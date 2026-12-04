@@ -150,7 +150,7 @@ jobs:
           mkdir -p sbom
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/sbom:/out" anchore/syft:v1.57.0@sha256:3c70e6d5979364cefdc22b51617a78fd264574d3bd6b4f84a351204147025e2a "${IMAGE}:${VERSION}" -o cyclonedx-json=/out/host-image.cdx.json
           test -s sbom/host-image.cdx.json
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the image digest and attach the SBOM
         env:
           REF: ${{ steps.push.outputs.ref }}
