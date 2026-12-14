@@ -2,7 +2,7 @@
 name: agentropy-deploy
 description: Deploy and verify an Agentropy runtime host as a container or on Kubernetes or OpenShift. Use when the user wants to build the host image, configure its environment, run it on SQLite or PostgreSQL, apply the manifests, check readiness, test rollout or pod loss on a kind cluster, or prepare an air-gapped install.
 license: Apache-2.0
-compatibility: Needs docker. The cluster test needs kind and kubectl. Run it from a checkout of the agentropy repository (the Dockerfile and manifests are under deploy/).
+compatibility: Needs a container engine. The cluster test needs kind and the Kubernetes command-line client. Run it from a checkout of the agentropy repository (the image build file and manifests are under deploy/).
 metadata:
   project: agentropy
   audience: operators
@@ -14,12 +14,13 @@ The host (`packages/examples/src/host.ts`) runs one runtime as a long-lived proc
 
 ## Build and run the image
 
-```sh
-docker build -f deploy/Dockerfile -t agentropy-host:0.0.0 .
-docker run -d --name host --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-  -v agentropy-data:/data -p 8080:8080 agentropy-host:0.0.0
-curl -fsS localhost:8080/readyz
-```
+From the repository root:
+
+1. Build the image `agentropy-host:0.0.0` from the build file in `deploy/`.
+2. Run it detached with a read-only root filesystem, a tmpfs at `/tmp`, all capabilities dropped, no new privileges, the named volume `agentropy-data` at `/data`, and port 8080 published.
+3. Request `/readyz` on port 8080. It must answer with success.
+
+The build command is in `docs/deployment.md`, and `.github/workflows/ci.yml` runs the image with these options.
 
 The image runs as user 1001 in group 0, so it also works with an arbitrary UID under the OpenShift `restricted-v2` SCC. The base image is pinned by digest.
 
@@ -46,13 +47,13 @@ The image runs as user 1001 in group 0, so it also works with an arbitrary UID u
 
 - `deploy/kubernetes`: StatefulSet (one replica, SQLite on a 1 Gi volume), ConfigMap policy, Service, and two NetworkPolicies (deny-all, plus an opt-in A2A ingress for namespaces labelled `agentropy.io/a2a-peer=true`).
 - `deploy/kubernetes-postgres`: overlay that swaps the StatefulSet for a two-replica Deployment on `AGENTROPY_PG_URL`.
-- Render with `kubectl kustomize deploy/kubernetes`. Replace the placeholder image `registry.example.com/agentropy/agentropy-host:0.0.0`, and pin it by digest.
+- Render `deploy/kubernetes` with kustomize. Replace the placeholder image `registry.example.com/agentropy/agentropy-host:0.0.0`, and pin it by digest.
 - Create the Secret `agentropy-a2a` (key `tokens`) **before** the pod starts if you want the A2A endpoint. It is optional.
 - SQLite is single-node by design. Scale out with PostgreSQL, never by adding StatefulSet replicas.
 
 ## Verify
 
-1. `node scripts/check-deploy.mjs` is the static check (manifests, Dockerfile, pinned actions and images, the kind job).
+1. `node scripts/check-deploy.mjs` is the static check (manifests, image build file, pinned actions and images, the kind job).
 2. `bash deploy/a2a-smoke.sh <host:port> <token>` checks the AgentCard, a 401 without a token, and a task completing over JSON-RPC.
 3. `bash deploy/kind-smoke.sh` is the live test. It creates a throwaway kind cluster, applies the manifests, checks readiness through the Service, runs the A2A smoke test, rolls the StatefulSet, deletes the pod with no grace and requires the accepted task to still be completed. `KEEP=1` keeps the cluster, and `KIND_IMAGE=kindest/node:<tag>` picks the node image.
 
@@ -65,4 +66,4 @@ Mirror the image, its signature and attestations together. The release plan in `
 ## PostgreSQL notes
 
 - Statement and lock timeouts are configurable (`statementTimeoutMs`, `lockTimeoutMs`). Timeouts surface as `Timeout`, not as a hang.
-- Latency scales with the round trip to the database. Measure on your own network with `pnpm exec vitest run packages/testkit/test/benchmarks.test.ts` and compare against `docs/slo.md`.
+- Latency scales with the round trip to the database. Measure on your own network by running the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, and compare against `docs/slo.md`.

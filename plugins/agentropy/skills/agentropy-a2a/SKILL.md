@@ -16,13 +16,13 @@ The contract is `docs/contracts/communication-v1.md`. The threat model rows TM-3
 
 The sample host does this when `AGENTROPY_A2A_TOKENS` is set. Use it as the template for your own host.
 
-```sh
-AGENTROPY_A2A_TOKENS=peer-token=ci-peer \
-AGENTROPY_ALLOW=agent:create,agent:share,delegation:delegate,task:dispatch,capability:notification:use \
-AGENTROPY_PUBLIC_URL=https://agents.example.com \
-node packages/examples/dist/host.js
-bash deploy/a2a-smoke.sh localhost:8080 peer-token
-```
+Start the sample host (`node packages/examples/dist/host.js`) with three environment variables set:
+
+- `AGENTROPY_A2A_TOKENS`: token and peer pairs, for example `peer-token=ci-peer`.
+- `AGENTROPY_ALLOW`: the grants, comma-separated: `agent:create,agent:share,delegation:delegate,task:dispatch,capability:notification:use`.
+- `AGENTROPY_PUBLIC_URL`: the public address peers reach the host at.
+
+Then `bash deploy/a2a-smoke.sh localhost:8080 peer-token` checks it.
 
 In your own code:
 

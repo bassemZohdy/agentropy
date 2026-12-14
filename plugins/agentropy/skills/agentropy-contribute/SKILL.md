@@ -2,7 +2,7 @@
 name: agentropy-contribute
 description: Contribute to the Agentropy repository itself. Use when changing its packages, contracts, docs, deploy files or backlog, running its full check suite, working through TODO.md roots, or preparing a commit or pull request that must pass CI and the DCO.
 license: Apache-2.0
-compatibility: A git checkout of the agentropy repository with Node.js 24 or newer, pnpm and bash. Docker and kind are needed only for the deployment checks.
+compatibility: A git checkout of the agentropy repository with Node.js 24 or newer, the package tool the root `package.json` names, and bash. A container engine and kind are needed only for the deployment checks.
 metadata:
   project: agentropy
   audience: contributors
@@ -14,7 +14,7 @@ Authoritative sources: `CONTRIBUTING.md`, `docs/plans/PROJECT.md`, `docs/adr/`, 
 
 ## Layout
 
-pnpm TypeScript monorepo under `packages/`:
+TypeScript workspace monorepo under `packages/`:
 
 | Package | Holds |
 |---|---|
@@ -29,10 +29,9 @@ Specs are in `docs/contracts/*-v1.md` and carry a revision number. `docs/api.md`
 
 ## Checks
 
+With the repository's package tool: add the dependencies from the frozen lockfile, run the `check` script (lint, typecheck, tests, prettier check, API index check), and run the `docs:api` script to regenerate `docs/api.md` after changing an export. Then:
+
 ```sh
-pnpm install --frozen-lockfile
-pnpm check            # lint, typecheck, tests, prettier check, API index check
-pnpm docs:api         # regenerate docs/api.md after changing an export
 bash .todo/todo-lint.sh TODO.md CHANGELOG.md
 node scripts/check-readiness.mjs
 node scripts/check-doc-links.mjs
@@ -40,7 +39,7 @@ node scripts/check-deploy.mjs
 node scripts/check-pack.mjs
 ```
 
-`.todo/check.sh` runs the backlog lint, the readiness check and `pnpm check` together, and CI runs it.
+`.todo/check.sh` runs the backlog lint, the readiness check and the `check` script together, and CI runs it.
 
 Opt-in live suites stay skipped without their environment: `AGENTROPY_PG_URL` (PostgreSQL), `AGENTROPY_CONDUCTOR_URL`, and the model API suite. Vitest aliases `@agentropy/*` to `src`, so tests need no build.
 
@@ -73,5 +72,5 @@ Opt-in live suites stay skipped without their environment: `AGENTROPY_PG_URL` (P
 ## Pitfalls seen here
 
 - Windows shells: write multi-line files with an editor tool rather than a quoted heredoc, and avoid `\n` escapes in generated text.
-- Git Bash path conversion can break `docker run` and `curl -o /dev/null`. Unset `MSYS_NO_PATHCONV` when a command misbehaves.
+- Git Bash path conversion can break container run commands and requests whose output goes to the null device. Unset `MSYS_NO_PATHCONV` when a command misbehaves.
 - A port-forward that was stopped can still hold its local port for a moment. Use a fresh port.

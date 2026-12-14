@@ -67,9 +67,7 @@ Prompts, personal data and credentials are redacted from telemetry by design. Do
 
 `docs/slo.md` lists the accepted targets, with an SQLite table and a PostgreSQL table. The PostgreSQL latency figures scale with the database round trip (an acceptance is about 36 sequential statements), so measure on your own network:
 
-```sh
-env AGENTROPY_PG_URL=postgres://… pnpm exec vitest run packages/testkit/test/benchmarks.test.ts --silent=false
-```
+Run the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, with its output shown. Set the environment variable `AGENTROPY_PG_URL` to your PostgreSQL address for the PostgreSQL table.
 
 Read the `[bench]` lines and compare them with the table. The suite's own assertions are floors an order of magnitude below the targets, so a missed target does not turn the suite red.
 

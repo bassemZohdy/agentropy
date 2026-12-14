@@ -2,7 +2,7 @@
 name: agentropy-build-agent
 description: Build a durable agent or application on the Agentropy TypeScript framework. Use when the user wants to write an Agentropy agent handler, create a local app, define agents, delegate tasks, wait on timers, events or human approvals, give agents tools or Agent Skills, or test an Agentropy agent offline.
 license: Apache-2.0
-compatibility: Node.js 24 or newer and pnpm. The Agentropy packages are private to the repository (not on npm yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.
+compatibility: Node.js 24 or newer and the package tool the root `package.json` names. The Agentropy packages are private to the repository (not on the public registry yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.
 metadata:
   project: agentropy
   audience: application-developers
@@ -62,8 +62,8 @@ Rules that are easy to get wrong:
 
 | Need | Use | Read |
 |---|---|---|
-| Human approval | request a human action and wait on it | `docs/human-actions.md`, `pnpm example:expense-approval` |
-| React to events over time | event wake-ups and subscriptions | `pnpm example:price-watch` |
+| Human approval | request a human action and wait on it | `docs/human-actions.md`, the `example:expense-approval` script |
+| React to events over time | event wake-ups and subscriptions | the `example:price-watch` script |
 | Tools (including MCP servers) | `McpToolProvider` plus the tool executor, which applies policy and audit | `docs/contracts/tool-v1.md` |
 | Model calls | the `reasoning` capability, optionally `routedReasoning` for residency and data-class routing | `docs/contracts/capability-v1.md` |
 | Agent Skills | `createLocalApp({ ..., skills: { registry } })` with an `InMemorySkillRegistry`, then `skills: [{ id, versionRange }]` in the definition. The handler reads `ctx.skills` | `docs/contracts/skill-v1.md` |
@@ -79,4 +79,4 @@ Rules that are easy to get wrong:
 
 ## Before calling it done
 
-Run `pnpm check` (lint, typecheck, tests, format check, API index check). If you added or changed an exported symbol, regenerate the API index with `pnpm docs:api`.
+Run the `check` script (lint, typecheck, tests, format check, API index check). If you added or changed an exported symbol, regenerate the API index with the `docs:api` script.
