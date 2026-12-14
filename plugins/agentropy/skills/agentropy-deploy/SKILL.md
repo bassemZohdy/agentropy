@@ -2,7 +2,7 @@
 name: agentropy-deploy
 description: Deploy and verify an Agentropy runtime host as a container or on Kubernetes or OpenShift. Use when the user wants to build the host image, configure its environment, run it on SQLite or PostgreSQL, apply the manifests, check readiness, test rollout or pod loss on a kind cluster, or prepare an air-gapped install.
 license: Apache-2.0
-compatibility: Needs docker. The cluster test needs kind and kubectl. Run it from a checkout of https://github.com/bassemZohdy/agentropy (the Dockerfile and manifests are under deploy/).
+compatibility: Needs docker. The cluster test needs kind and kubectl. Run it from a checkout of the agentropy repository (the Dockerfile and manifests are under deploy/).
 metadata:
   project: agentropy
   audience: operators

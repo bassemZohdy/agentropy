@@ -2,7 +2,7 @@
 name: agentropy-contribute
 description: Contribute to the Agentropy repository itself. Use when changing its packages, contracts, docs, deploy files or backlog, running its full check suite, working through TODO.md roots, or preparing a commit or pull request that must pass CI and the DCO.
 license: Apache-2.0
-compatibility: A git checkout of https://github.com/bassemZohdy/agentropy with Node.js 24 or newer, pnpm and bash. Docker and kind are needed only for the deployment checks.
+compatibility: A git checkout of the agentropy repository with Node.js 24 or newer, pnpm and bash. Docker and kind are needed only for the deployment checks.
 metadata:
   project: agentropy
   audience: contributors
@@ -55,7 +55,7 @@ Opt-in live suites stay skipped without their environment: `AGENTROPY_PG_URL` (P
 
 ## The backlog
 
-`TODO.md` is the live task tree in the [todo-skills](https://github.com/bassemZohdy/todo-skills) format. `CHANGELOG.md` records finished roots.
+`TODO.md` is the live task tree in the todo-skills format. `CHANGELOG.md` records finished roots.
 
 - Each node has an ID, priority, effort, a `Done when:` command and a `Links:` line. A node is done when its command passes, so never tick one on faith.
 - Blocked nodes use `[!]` with a `Blocked:` line that says what is needed and from whom.

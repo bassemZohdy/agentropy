@@ -2,7 +2,7 @@
 name: agentropy-build-agent
 description: Build a durable agent or application on the Agentropy TypeScript framework. Use when the user wants to write an Agentropy agent handler, create a local app, define agents, delegate tasks, wait on timers, events or human approvals, give agents tools or Agent Skills, or test an Agentropy agent offline.
 license: Apache-2.0
-compatibility: Node.js 24 or newer and pnpm. The Agentropy packages are private to the repository (not on npm yet), so work inside a checkout or workspace that contains packages/ from https://github.com/bassemZohdy/agentropy.
+compatibility: Node.js 24 or newer and pnpm. The Agentropy packages are private to the repository (not on npm yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.
 metadata:
   project: agentropy
   audience: application-developers
