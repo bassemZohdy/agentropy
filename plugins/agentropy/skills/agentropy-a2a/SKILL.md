@@ -55,6 +55,6 @@ Push-config paging and message history. `ListTasks`, task continuation through `
 
 ## Test it
 
-- Interop with the reference SDK `@a2a-js/sdk` 1.3.0 is tested in both directions in `packages/testkit/test/a2a-interop.test.ts`.
+- Interop with the A2A project's reference JavaScript SDK, version 1.3.0, is tested in both directions in `packages/testkit/test/a2a-interop.test.ts`.
 - `defineCommunicationConformance` runs the shared provider suite against any new provider.
 - Typical failures: `401` means the token or principal map is wrong. A task that never completes usually means `AGENTROPY_ALLOW` is missing `capability:notification:use`. A card with the wrong URL means `AGENTROPY_PUBLIC_URL` is unset.

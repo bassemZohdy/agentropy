@@ -2,7 +2,7 @@
 name: agentropy-build-agent
 description: Build a durable agent or application on the Agentropy TypeScript framework. Use when the user wants to write an Agentropy agent handler, create a local app, define agents, delegate tasks, wait on timers, events or human approvals, give agents tools or Agent Skills, or test an Agentropy agent offline.
 license: Apache-2.0
-compatibility: Node.js 24 or newer and the package tool the root `package.json` names. The Agentropy packages are private to the repository (not on the public registry yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.
+compatibility: Node.js 24 or newer and the repository's own tooling. The Agentropy packages are private to the repository (not published yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.
 metadata:
   project: agentropy
   audience: application-developers
@@ -15,7 +15,7 @@ An Agentropy agent is a **handler**. It gets an invocation and returns a **dispo
 ## 1. Write the handler
 
 ```ts
-import type { Agent } from '@agentropy/core';
+// Import the Agent type from the core package (packages/core), by its workspace name.
 
 const reminder: Agent<{ message: string; delayMs: number }> = {
   handle: async (inv) => {
@@ -37,8 +37,8 @@ const reminder: Agent<{ message: string; delayMs: number }> = {
 ## 2. Create the app, instance and task
 
 ```ts
-import { createLocalApp } from '@agentropy/runtime';
-import { SqliteStore } from '@agentropy/store-sqlite';
+// Import createLocalApp from the runtime package and SqliteStore from the SQLite store package
+// (packages/runtime, packages/store-sqlite), each by its workspace name.
 
 const app = createLocalApp({ store: new SqliteStore({ path: './app.db' }), pdp: myPolicy });
 app.define(definition('reminder'), reminder);
@@ -72,7 +72,7 @@ Rules that are easy to get wrong:
 
 ## 4. Test offline
 
-- Use `FakeClock` from `@agentropy/testkit` and `await app.runUntilIdle()` instead of real timers and `app.start()`.
+- Use `FakeClock` from the testkit package and `await app.runUntilIdle()` instead of real timers and `app.start()`.
 - `blockNetwork()` from the testkit makes accidental outbound calls fail. Live suites opt in with `allowNetwork([...])`.
 - Writing a new store, communication provider or workflow adapter? Run the shared suites (`defineStoreConformance`, `defineCommunicationConformance`, `defineWorkflowEngineConformance`) against it. See `docs/conformance-kit.md`.
 - Test crash recovery for anything stateful: stop the app mid-task, reopen the store, and check the task resumes from its checkpoint with no duplicate side effect.
