@@ -1,0 +1,11 @@
+{
+  "bundle": "plugins/agentropy",
+  "out": "directory/claude/agentropy",
+  "rewords": "directory/claude/rewords.json",
+  "manifest": {
+    "homepage": "https://github.com/bassemZohdy/agentropy",
+    "repository": "https://github.com/bassemZohdy/agentropy",
+    "documentationUrl": "https://github.com/bassemZohdy/agentropy/blob/main/docs/skills.md",
+    "supportUrl": "https://github.com/bassemZohdy/agentropy/issues"
+  }
+}
