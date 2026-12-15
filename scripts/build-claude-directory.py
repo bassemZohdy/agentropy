@@ -11,7 +11,6 @@ the bundle's files, the rewording that directory needs, the listing links and th
 
 Configuration: directory/claude/config.json (paths are relative to the repository root).
 """
-import filecmp
 import json
 import pathlib
 import shutil
@@ -37,7 +36,7 @@ def build(out):
         dst = out / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         if rel in rewords:
-            text = src.read_bytes().decode('utf-8')
+            text = src.read_bytes().decode('utf-8').replace('\r\n', '\n')  # a Windows checkout may hold CRLF
             for old, new in rewords[rel]:
                 if text.count(old) != 1:
                     sys.exit(f'{rel}: expected this text exactly once, found {text.count(old)}: {old[:90]!r}\n'
@@ -65,7 +64,10 @@ def same(a, b):
     if left != right:
         return f'file lists differ: {sorted(set(left) ^ set(right))}'
     for rel in left:
-        if not filecmp.cmp(a / rel, b / rel, shallow=False):
+        one, two = (a / rel).read_bytes(), (b / rel).read_bytes()
+        if not rel.endswith('.png'):               # ignore the line endings of a checkout
+            one, two = one.replace(b'\r\n', b'\n'), two.replace(b'\r\n', b'\n')
+        if one != two:
             return f'{rel} differs'
     return ''
 
