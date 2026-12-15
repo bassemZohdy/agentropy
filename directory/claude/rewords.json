@@ -1,0 +1,72 @@
+{
+ "skills/agentropy-a2a/SKILL.md": [
+  [
+   "```sh\nAGENTROPY_A2A_TOKENS=peer-token=ci-peer \\\nAGENTROPY_ALLOW=agent:create,agent:share,delegation:delegate,task:dispatch,capability:notification:use \\\nAGENTROPY_PUBLIC_URL=https://agents.example.com \\\nnode packages/examples/dist/host.js\nbash deploy/a2a-smoke.sh localhost:8080 peer-token\n```",
+   "Start the sample host (`node packages/examples/dist/host.js`) with three environment variables set:\n\n- `AGENTROPY_A2A_TOKENS`: token and peer pairs, for example `peer-token=ci-peer`.\n- `AGENTROPY_ALLOW`: the grants, comma-separated: `agent:create,agent:share,delegation:delegate,task:dispatch,capability:notification:use`.\n- `AGENTROPY_PUBLIC_URL`: the public address peers reach the host at.\n\nThen `bash deploy/a2a-smoke.sh localhost:8080 peer-token` checks it."
+  ],
+  [
+   "- Interop with the reference SDK `@a2a-js/sdk` 1.3.0 is tested in both directions in `packages/testkit/test/a2a-interop.test.ts`.",
+   "- Interop with the A2A project's reference JavaScript SDK, version 1.3.0, is tested in both directions in `packages/testkit/test/a2a-interop.test.ts`."
+  ]
+ ],
+ "skills/agentropy-build-agent/SKILL.md": [
+  [
+   "compatibility: Node.js 24 or newer and pnpm. The Agentropy packages are private to the repository (not on npm yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.",
+   "compatibility: Node.js 24 or newer and the repository's own tooling. The Agentropy packages are private to the repository (not published yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository."
+  ],
+  [
+   "import type { Agent } from '@agentropy/core';",
+   "// Import the Agent type from the core package (packages/core), by its workspace name."
+  ],
+  [
+   "import { createLocalApp } from '@agentropy/runtime';\nimport { SqliteStore } from '@agentropy/store-sqlite';",
+   "// Import createLocalApp from the runtime package and SqliteStore from the SQLite store package\n// (packages/runtime, packages/store-sqlite), each by its workspace name."
+  ],
+  [
+   "| Human approval | request a human action and wait on it | `docs/human-actions.md`, `pnpm example:expense-approval` |\n| React to events over time | event wake-ups and subscriptions | `pnpm example:price-watch` |",
+   "| Human approval | request a human action and wait on it | `docs/human-actions.md`, the `example:expense-approval` script |\n| React to events over time | event wake-ups and subscriptions | the `example:price-watch` script |"
+  ],
+  [
+   "- Use `FakeClock` from `@agentropy/testkit` and `await app.runUntilIdle()` instead of real timers and `app.start()`.",
+   "- Use `FakeClock` from the testkit package and `await app.runUntilIdle()` instead of real timers and `app.start()`."
+  ],
+  [
+   "Run `pnpm check` (lint, typecheck, tests, format check, API index check). If you added or changed an exported symbol, regenerate the API index with `pnpm docs:api`.",
+   "Run the `check` script (lint, typecheck, tests, format check, API index check). If you added or changed an exported symbol, regenerate the API index with the `docs:api` script."
+  ]
+ ],
+ "skills/agentropy-contribute/SKILL.md": [
+  [
+   "compatibility: A git checkout of the agentropy repository with Node.js 24 or newer, pnpm and bash. Docker and kind are needed only for the deployment checks.\nmetadata:\n  project: agentropy\n  audience: contributors\n---\n\n# Contribute to Agentropy\n\nAuthoritative sources: `CONTRIBUTING.md`, `docs/plans/PROJECT.md`, `docs/adr/`, `docs/contracts/`. This skill is the working summary.\n\n## Layout\n\npnpm TypeScript monorepo under `packages/`:\n\n| Package | Holds |\n|---|---|\n| `core` | Domain types, schemas, the `Store` port, errors, telemetry interfaces |\n| `runtime` | Scheduler, pool, task service, A2A, MCP, skills, workflow glue, outbox, `createLocalApp` |\n| `store-sqlite`, `store-postgres` | Store adapters |\n| `workflow-conductor` | Conductor workflow adapter |\n| `testkit` | Fakes, fake clock, network guard, conformance suites, integration tests |\n| `examples` | Quickstart, sample host (`host.ts`) used by the image |\n\nSpecs are in `docs/contracts/*-v1.md` and carry a revision number. `docs/api.md` is generated.\n\n## Checks\n\n```sh\npnpm install --frozen-lockfile\npnpm check            # lint, typecheck, tests, prettier check, API index check\npnpm docs:api         # regenerate docs/api.md after changing an export\nbash .todo/todo-lint.sh TODO.md CHANGELOG.md\nnode scripts/check-readiness.mjs\nnode scripts/check-doc-links.mjs\nnode scripts/check-deploy.mjs\nnode scripts/check-pack.mjs\n```\n\n`.todo/check.sh` runs the backlog lint, the readiness check and `pnpm check` together, and CI runs it.\n\nOpt-in live suites stay skipped without their environment: `AGENTROPY_PG_URL` (PostgreSQL), `AGENTROPY_CONDUCTOR_URL`, and the model API suite. Vitest aliases `@agentropy/*` to `src`, so tests need no build.\n\n## Rules from CONTRIBUTING\n\n- A runtime, capability or communication change needs a **specification revision** in `docs/contracts/`, clear failure semantics, tenant and authorization analysis, and conformance tests.\n- Mandatory audit, task durability and isolation policies cannot be bypassed for convenience.\n- Keep unrelated projects out of core dependencies.\n- No secrets, credentials, user content or production data in commits.\n- Security reports go through `SECURITY.md`, never a public issue.\n- Every commit needs a DCO sign-off line: `git commit -s`, using your genuine name and an address you control.\n\n## The backlog\n\n`TODO.md` is the live task tree in the todo-skills format. `CHANGELOG.md` records finished roots.\n\n- Each node has an ID, priority, effort, a `Done when:` command and a `Links:` line. A node is done when its command passes, so never tick one on faith.\n- Blocked nodes use `[!]` with a `Blocked:` line that says what is needed and from whom.\n- When every child of a root is `[x]`, the root moves out of `TODO.md` into `CHANGELOG.md` under `[Unreleased]`, with Ref, Validated, Docs and Notes, and an honest \"Not done\" for what was left out. `TODO.md` stays under 120 lines.\n- Do not restructure the tree or mark unimplemented work complete as part of an unrelated change.\n\n## Working method that fits this repo\n\n1. Branch, change, run the checks above, commit, then fast-forward `main`. Ask the maintainer before pushing, and watch CI after.\n2. Prefer a live check over a fake when behaviour matters. The first live runs against Conductor and a real model API found behaviour the in-process fakes had hidden.\n3. Document what a check does not cover (for example the kind test does not exercise NetworkPolicy enforcement). Do not claim more than a test shows.\n4. Keep docs and code together: contracts, `docs/compatibility.md`, `docs/deployment.md` and the threat model (`docs/security/threat-model.md`) change in the same commit as the behaviour.\n5. Pin third-party GitHub Actions by commit SHA and service images by digest. `scripts/check-deploy.mjs` enforces it.\n\n## Pitfalls seen here\n\n- Windows shells: write multi-line files with an editor tool rather than a quoted heredoc, and avoid `\\n` escapes in generated text.\n- Git Bash path conversion can break `docker run` and `curl -o /dev/null`. Unset `MSYS_NO_PATHCONV` when a command misbehaves.",
+   "compatibility: A git checkout of the agentropy repository with Node.js 24 or newer, the package tool the root `package.json` names, and bash. A container engine and kind are needed only for the deployment checks.\nmetadata:\n  project: agentropy\n  audience: contributors\n---\n\n# Contribute to Agentropy\n\nAuthoritative sources: `CONTRIBUTING.md`, `docs/plans/PROJECT.md`, `docs/adr/`, `docs/contracts/`. This skill is the working summary.\n\n## Layout\n\nTypeScript workspace monorepo under `packages/`:\n\n| Package | Holds |\n|---|---|\n| `core` | Domain types, schemas, the `Store` port, errors, telemetry interfaces |\n| `runtime` | Scheduler, pool, task service, A2A, MCP, skills, workflow glue, outbox, `createLocalApp` |\n| `store-sqlite`, `store-postgres` | Store adapters |\n| `workflow-conductor` | Conductor workflow adapter |\n| `testkit` | Fakes, fake clock, network guard, conformance suites, integration tests |\n| `examples` | Quickstart, sample host (`host.ts`) used by the image |\n\nSpecs are in `docs/contracts/*-v1.md` and carry a revision number. `docs/api.md` is generated.\n\n## Checks\n\nWith the repository's package tool: add the dependencies from the frozen lockfile, run the `check` script (lint, typecheck, tests, prettier check, API index check), and run the `docs:api` script to regenerate `docs/api.md` after changing an export. Then:\n\n```sh\nbash .todo/todo-lint.sh TODO.md CHANGELOG.md\nnode scripts/check-readiness.mjs\nnode scripts/check-doc-links.mjs\nnode scripts/check-deploy.mjs\nnode scripts/check-pack.mjs\n```\n\n`.todo/check.sh` runs the backlog lint, the readiness check and the `check` script together, and CI runs it.\n\nOpt-in live suites stay skipped without their environment: `AGENTROPY_PG_URL` (PostgreSQL), `AGENTROPY_CONDUCTOR_URL`, and the model API suite. Vitest aliases `@agentropy/*` to `src`, so tests need no build.\n\n## Rules from CONTRIBUTING\n\n- A runtime, capability or communication change needs a **specification revision** in `docs/contracts/`, clear failure semantics, tenant and authorization analysis, and conformance tests.\n- Mandatory audit, task durability and isolation policies cannot be bypassed for convenience.\n- Keep unrelated projects out of core dependencies.\n- No secrets, credentials, user content or production data in commits.\n- Security reports go through `SECURITY.md`, never a public issue.\n- Every commit needs a DCO sign-off line: `git commit -s`, using your genuine name and an address you control.\n\n## The backlog\n\n`TODO.md` is the live task tree in the todo-skills format. `CHANGELOG.md` records finished roots.\n\n- Each node has an ID, priority, effort, a `Done when:` command and a `Links:` line. A node is done when its command passes, so never tick one on faith.\n- Blocked nodes use `[!]` with a `Blocked:` line that says what is needed and from whom.\n- When every child of a root is `[x]`, the root moves out of `TODO.md` into `CHANGELOG.md` under `[Unreleased]`, with Ref, Validated, Docs and Notes, and an honest \"Not done\" for what was left out. `TODO.md` stays under 120 lines.\n- Do not restructure the tree or mark unimplemented work complete as part of an unrelated change.\n\n## Working method that fits this repo\n\n1. Branch, change, run the checks above, commit, then fast-forward `main`. Ask the maintainer before pushing, and watch CI after.\n2. Prefer a live check over a fake when behaviour matters. The first live runs against Conductor and a real model API found behaviour the in-process fakes had hidden.\n3. Document what a check does not cover (for example the kind test does not exercise NetworkPolicy enforcement). Do not claim more than a test shows.\n4. Keep docs and code together: contracts, `docs/compatibility.md`, `docs/deployment.md` and the threat model (`docs/security/threat-model.md`) change in the same commit as the behaviour.\n5. Pin third-party GitHub Actions by commit SHA and service images by digest. `scripts/check-deploy.mjs` enforces it.\n\n## Pitfalls seen here\n\n- Windows shells: write multi-line files with an editor tool rather than a quoted heredoc, and avoid `\\n` escapes in generated text.\n- Git Bash path conversion can break container run commands and requests whose output goes to the null device. Unset `MSYS_NO_PATHCONV` when a command misbehaves."
+  ]
+ ],
+ "skills/agentropy-deploy/SKILL.md": [
+  [
+   "compatibility: Needs docker. The cluster test needs kind and kubectl. Run it from a checkout of the agentropy repository (the Dockerfile and manifests are under deploy/).",
+   "compatibility: Needs a container engine. The cluster test needs kind and the Kubernetes command-line client. Run it from a checkout of the agentropy repository (the image build file and manifests are under deploy/)."
+  ],
+  [
+   "```sh\ndocker build -f deploy/Dockerfile -t agentropy-host:0.0.0 .\ndocker run -d --name host --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \\\n  -v agentropy-data:/data -p 8080:8080 agentropy-host:0.0.0\ncurl -fsS localhost:8080/readyz\n```",
+   "From the repository root:\n\n1. Build the image `agentropy-host:0.0.0` from the build file in `deploy/`.\n2. Run it detached with a read-only root filesystem, a tmpfs at `/tmp`, all capabilities dropped, no new privileges, the named volume `agentropy-data` at `/data`, and port 8080 published.\n3. Request `/readyz` on port 8080. It must answer with success.\n\nThe build command is in `docs/deployment.md`, and `.github/workflows/ci.yml` runs the image with these options."
+  ],
+  [
+   "- Render with `kubectl kustomize deploy/kubernetes`. Replace the placeholder image `registry.example.com/agentropy/agentropy-host:0.0.0`, and pin it by digest.",
+   "- Render `deploy/kubernetes` with kustomize. Replace the placeholder image `registry.example.com/agentropy/agentropy-host:0.0.0`, and pin it by digest."
+  ],
+  [
+   "1. `node scripts/check-deploy.mjs` is the static check (manifests, Dockerfile, pinned actions and images, the kind job).",
+   "1. `node scripts/check-deploy.mjs` is the static check (manifests, image build file, pinned actions and images, the kind job)."
+  ],
+  [
+   "- Latency scales with the round trip to the database. Measure on your own network with `pnpm exec vitest run packages/testkit/test/benchmarks.test.ts` and compare against `docs/slo.md`.",
+   "- Latency scales with the round trip to the database. Measure on your own network by running the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, and compare against `docs/slo.md`."
+  ]
+ ],
+ "skills/agentropy-operate/SKILL.md": [
+  [
+   "```sh\nenv AGENTROPY_PG_URL=postgres://… pnpm exec vitest run packages/testkit/test/benchmarks.test.ts --silent=false\n```",
+   "Run the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, with its output shown. Set the environment variable `AGENTROPY_PG_URL` to your PostgreSQL address for the PostgreSQL table."
+  ]
+ ]
+}

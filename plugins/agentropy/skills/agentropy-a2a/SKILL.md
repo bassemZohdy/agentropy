@@ -16,13 +16,13 @@ The contract is `docs/contracts/communication-v1.md`. The threat model rows TM-3
 
 The sample host does this when `AGENTROPY_A2A_TOKENS` is set. Use it as the template for your own host.
 
-Start the sample host (`node packages/examples/dist/host.js`) with three environment variables set:
-
-- `AGENTROPY_A2A_TOKENS`: token and peer pairs, for example `peer-token=ci-peer`.
-- `AGENTROPY_ALLOW`: the grants, comma-separated: `agent:create,agent:share,delegation:delegate,task:dispatch,capability:notification:use`.
-- `AGENTROPY_PUBLIC_URL`: the public address peers reach the host at.
-
-Then `bash deploy/a2a-smoke.sh localhost:8080 peer-token` checks it.
+```sh
+AGENTROPY_A2A_TOKENS=peer-token=ci-peer \
+AGENTROPY_ALLOW=agent:create,agent:share,delegation:delegate,task:dispatch,capability:notification:use \
+AGENTROPY_PUBLIC_URL=https://agents.example.com \
+node packages/examples/dist/host.js
+bash deploy/a2a-smoke.sh localhost:8080 peer-token
+```
 
 In your own code:
 
@@ -55,6 +55,6 @@ Push-config paging and message history. `ListTasks`, task continuation through `
 
 ## Test it
 
-- Interop with the A2A project's reference JavaScript SDK, version 1.3.0, is tested in both directions in `packages/testkit/test/a2a-interop.test.ts`.
+- Interop with the reference SDK `@a2a-js/sdk` 1.3.0 is tested in both directions in `packages/testkit/test/a2a-interop.test.ts`.
 - `defineCommunicationConformance` runs the shared provider suite against any new provider.
 - Typical failures: `401` means the token or principal map is wrong. A task that never completes usually means `AGENTROPY_ALLOW` is missing `capability:notification:use`. A card with the wrong URL means `AGENTROPY_PUBLIC_URL` is unset.
