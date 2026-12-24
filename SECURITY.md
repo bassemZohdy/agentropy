@@ -1,6 +1,6 @@
 # Security policy
 
-Agentropy is pre-1.0: no release is published and no API is stable ([compatibility matrix](docs/compatibility.md)). Security reports are still welcome for the code in this repository, the container image and the deployment files.
+Agentropy is pre-1.0: its releases are 0.x and no API is stable ([compatibility matrix](docs/compatibility.md)). Security reports are welcome for the code in this repository, the published packages (`@agentropy/*`), the container image and the deployment files.
 
 ## Reporting a vulnerability
 

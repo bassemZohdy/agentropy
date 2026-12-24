@@ -73,7 +73,7 @@ No gate is marked closed merely because a proposal was written.
 
 ## Status 2026-11-05
 
-Live queue: [TODO.md](../../TODO.md). Verified work: `CHANGELOG.md` `[Unreleased]`. Acceptance evidence: [acceptance-matrix.json](acceptance-matrix.json) (31 of 31 criteria verified by drained roots).
+Live queue: [TODO.md](../../TODO.md). Verified work: [CHANGELOG.md](../../CHANGELOG.md). Acceptance evidence: [acceptance-matrix.json](acceptance-matrix.json) (31 of 31 criteria verified by drained roots).
 
 | Wave 1 step                                                                             | Lane               | Roots                                    | Status                                                                |
 | --------------------------------------------------------------------------------------- | ------------------ | ---------------------------------------- | --------------------------------------------------------------------- |

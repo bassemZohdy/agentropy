@@ -60,7 +60,7 @@ Known limits of that test: it does not cover the PostgreSQL overlay, OpenShift i
 
 ## Air-gapped installs
 
-Mirror the image, its signature and attestations together. The release plan in `docs/release.md` covers SBOMs, cosign signing and provenance. Nothing is published yet, so build from source today.
+Mirror the image, its signature and attestations together. Each release publishes it as `ghcr.io/bassemzohdy/agentropy-host:<version>` (linux/amd64, never `latest`), so use that digest or build from source. `docs/release.md` covers SBOMs, cosign signing, provenance and how to verify them.
 
 ## PostgreSQL notes
 

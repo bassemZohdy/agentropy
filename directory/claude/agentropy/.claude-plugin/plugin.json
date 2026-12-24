@@ -1,6 +1,6 @@
 {
   "name": "agentropy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent Skills for building, deploying, integrating, operating and contributing to Agentropy, a composable multi-agent framework for reliable autonomous work.",
   "author": {
     "name": "Bassem Zohdy"

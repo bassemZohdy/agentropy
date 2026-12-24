@@ -59,6 +59,8 @@ jobs:
         run: node scripts/check-deploy.mjs
       - name: API reference up to date
         run: node scripts/api-index.mjs --check
+      - name: Claude directory edition up to date
+        run: python3 scripts/build-claude-directory.py --check
       - name: Release packaging (pack, inspect, install tarballs, run a task)
         run: node scripts/check-pack.mjs
       - name: SBOMs (CycloneDX) for the packages and the host application (TASK-030.2)

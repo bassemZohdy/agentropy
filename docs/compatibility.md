@@ -44,16 +44,16 @@
 
 | Contract | Revision |
 |---|---|
-| [Agent v1](contracts/agent-v1.md) | 11 |
-| [Capability v1](contracts/capability-v1.md) | 13 |
-| [Communication v1](contracts/communication-v1.md) | 7 |
-| [Security v1](contracts/security-v1.md) | 8 |
-| [Tool v1](contracts/tool-v1.md) | 3 |
-| [Skill v1](contracts/skill-v1.md) | 1 |
+| [Agent v1](contracts/agent-v1.md) | 16 |
+| [Capability v1](contracts/capability-v1.md) | 16 |
+| [Communication v1](contracts/communication-v1.md) | 19 |
+| [Security v1](contracts/security-v1.md) | 12 |
+| [Tool v1](contracts/tool-v1.md) | 8 |
+| [Skill v1](contracts/skill-v1.md) | 3 |
 | [Errors v1](contracts/errors-v1.md) | 2 |
 | [Agent Implementation v1](contracts/agent-implementation-v1.md) | 1 |
-| [Observability v1](contracts/observability-v1.md) | 5 |
-| [Runtime contract](runtime-contract.md) | 5 |
-| [Messaging contract](messaging-contract.md) | 4 |
+| [Observability v1](contracts/observability-v1.md) | 7 |
+| [Runtime contract](runtime-contract.md) | 12 |
+| [Messaging contract](messaging-contract.md) | 5 |
 
 Store schema version 1 (`SqliteStore`) and 2 (`PostgresStore`, commit-ordered `seq`, FEAT-032.3), each with additive evolution (new collections and index fields are created and backfilled on start); a database written by a newer release is refused ([ADR-0029](adr/0029-upgrades-and-version-migration.md)).

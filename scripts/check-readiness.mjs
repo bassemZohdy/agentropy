@@ -5,7 +5,8 @@
 //     must exist and name the criterion ID verbatim.
 //  3. The legacy-ID crosswalk maps every archived legacy ID exactly once, preserves status, and points
 //     to an existing root (or `archive` for completed items).
-//  4. Every contract's title revision equals the highest revision in its revision-history table.
+//  4. Every contract's title revision equals the highest revision in its revision-history table, and the contract
+//     table of docs/compatibility.md names every contract with its current revision.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -122,6 +123,13 @@ for (const file of readdirSync('docs/contracts')) {
   if (!title) fail(`docs/contracts/${file}: title does not state "revision N"`);
   else if (revs.length && Number(title[1]) !== Math.max(...revs))
     fail(`docs/contracts/${file}: title revision ${title[1]} but history max is ${Math.max(...revs)}`);
+}
+const table = read('docs/compatibility.md').split('## Contracts')[1] ?? '';
+const stated = new Map([...table.matchAll(/^\| \[[^\]]+\]\(([^)]+)\) \| (\d+) \|$/gm)].map((m) => [m[1], m[2]]));
+for (const file of [...readdirSync('docs/contracts').map((f) => `contracts/${f}`), 'runtime-contract.md', 'messaging-contract.md']) {
+  const current = read(join('docs', file)).match(/revision (\d+)/)?.[1];
+  if (stated.get(file) !== current)
+    fail(`docs/compatibility.md: the contract table says ${stated.get(file) ?? 'nothing'} for ${file}, which is at revision ${current}`);
 }
 
 if (errors.length) {

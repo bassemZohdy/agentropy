@@ -2,7 +2,7 @@
 name: agentropy-build-agent
 description: Build a durable agent or application on the Agentropy TypeScript framework. Use when the user wants to write an Agentropy agent handler, create a local app, define agents, delegate tasks, wait on timers, events or human approvals, give agents tools or Agent Skills, or test an Agentropy agent offline.
 license: Apache-2.0
-compatibility: Node.js 24 or newer and pnpm. The Agentropy packages are private to the repository (not on npm yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.
+compatibility: Node.js 24 or newer. The Agentropy packages are on npm as 0.x releases (@agentropy/runtime, @agentropy/store-sqlite and four more). The documents, examples and scripts named here are in a checkout of the agentropy repository, which needs pnpm.
 metadata:
   project: agentropy
   audience: application-developers
@@ -54,7 +54,7 @@ Rules that are easy to get wrong:
 - **Policy is mandatory.** There is no allow-all default. Supply a `PolicyDecisionPoint`. `packages/examples/src/common.ts` has `SameTenantPolicy` and a `definition()` helper that fills defaults.
 - **Callers are `TrustedPrincipal`s** that your transport has already authenticated. Never build one from request data you did not verify.
 - **Every write takes an idempotency key.** Repeating a call with the same key returns the same instance or task.
-- **Store choice:** `SqliteStore` for one process. `PostgresStore` when several workers share a database (it needs `pg`). `MemoryStore` loses everything on exit and is only for tests.
+- **Store choice:** `SqliteStore` for one host. `PostgresStore` when workers on several hosts share a database (it needs `pg`). `MemoryStore` loses everything on exit and is only for tests.
 - **Limits:** input, output, event and prompt sizes are bounded (`RuntimeLimits`: `maxInputBytes`, `maxOutputBytes` 1 MiB, `maxEventBytes` 256 KiB, `maxPromptBytes` 16 KiB). Oversized output fails the task.
 - **Side effects** need an idempotency key or reconciliation. The runtime gives at-least-once delivery, never exactly-once.
 
@@ -79,4 +79,4 @@ Rules that are easy to get wrong:
 
 ## Before calling it done
 
-Run `pnpm check` (lint, typecheck, tests, format check, API index check). If you added or changed an exported symbol, regenerate the API index with `pnpm docs:api`.
+Run your project's own checks. In a checkout of the agentropy repository that is `pnpm check` (lint, typecheck, tests, format check, API index check), and `pnpm docs:api` regenerates the API index when you added or changed an exported symbol.

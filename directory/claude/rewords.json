@@ -11,8 +11,8 @@
  ],
  "skills/agentropy-build-agent/SKILL.md": [
   [
-   "compatibility: Node.js 24 or newer and pnpm. The Agentropy packages are private to the repository (not on npm yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository.",
-   "compatibility: Node.js 24 or newer and the repository's own tooling. The Agentropy packages are private to the repository (not published yet), so work inside a checkout or workspace that contains packages/ from the agentropy repository."
+   "compatibility: Node.js 24 or newer. The Agentropy packages are on npm as 0.x releases (@agentropy/runtime, @agentropy/store-sqlite and four more). The documents, examples and scripts named here are in a checkout of the agentropy repository, which needs pnpm.",
+   "compatibility: Node.js 24 or newer. The Agentropy packages are published as 0.x releases. The documents, examples and scripts named here are in a checkout of the agentropy repository, which brings its own tooling."
   ],
   [
    "import type { Agent } from '@agentropy/core';",
@@ -31,8 +31,8 @@
    "- Use `FakeClock` from the testkit package and `await app.runUntilIdle()` instead of real timers and `app.start()`."
   ],
   [
-   "Run `pnpm check` (lint, typecheck, tests, format check, API index check). If you added or changed an exported symbol, regenerate the API index with `pnpm docs:api`.",
-   "Run the `check` script (lint, typecheck, tests, format check, API index check). If you added or changed an exported symbol, regenerate the API index with the `docs:api` script."
+   "Run your project's own checks. In a checkout of the agentropy repository that is `pnpm check` (lint, typecheck, tests, format check, API index check), and `pnpm docs:api` regenerates the API index when you added or changed an exported symbol.",
+   "Run your project's own checks. In a checkout of the agentropy repository that is the `check` script (lint, typecheck, tests, format check, API index check), and the `docs:api` script regenerates the API index when you added or changed an exported symbol."
   ]
  ],
  "skills/agentropy-contribute/SKILL.md": [
@@ -61,6 +61,10 @@
   [
    "- Latency scales with the round trip to the database. Measure on your own network with `pnpm exec vitest run packages/testkit/test/benchmarks.test.ts` and compare against `docs/slo.md`.",
    "- Latency scales with the round trip to the database. Measure on your own network by running the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, and compare against `docs/slo.md`."
+  ],
+  [
+   "Mirror the image, its signature and attestations together. Each release publishes it as `ghcr.io/bassemzohdy/agentropy-host:<version>` (linux/amd64, never `latest`), so use that digest or build from source. `docs/release.md` covers SBOMs, cosign signing, provenance and how to verify them.",
+   "Mirror the image, its signature and attestations together. Each release publishes it (linux/amd64) under the name in `docs/deployment.md`, so use that digest or build from source. `docs/release.md` covers SBOMs, cosign signing, provenance and how to verify them."
   ]
  ],
  "skills/agentropy-operate/SKILL.md": [
