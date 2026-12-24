@@ -24,7 +24,7 @@ Each accepted task pins its AgentDefinition/Profile and effective capability/pro
 
 ## Quarantine an agent instance
 
-There is no separate quarantine state ([ADR-0030](adr/0030-hardening-and-d24-decisions.md)). To isolate a misbehaving instance: (1) `suspendInstance` — no new tasks are accepted; (2) `revokeAuthority(grantRef)` for each grant its running tasks use — handlers get an `AuthorityExpired` abort, their next protected effect is refused and the tasks wait behind the dispatch gate; (3) inspect `listEffects(taskId)` and the audit log (`audit:read`); (4) either `reauthorize` and `resumeInstance`, or cancel the tasks and `retireInstance`. Every step is audited.
+There is no separate quarantine state ([ADR-0030](adr/0030-hardening-and-d24-decisions.md)). To isolate a misbehaving instance: (1) `suspendInstance` — no new tasks are accepted; (2) `revokeAuthority(grantRef)` for each grant its running tasks use — handlers get an `AuthorityExpired` abort, their next protected effect is refused and the tasks wait behind the dispatch gate (a handler that ignores the abort is fenced at `maxActivationMs`); (3) inspect `listEffects(taskId)` and the audit log (`audit:read`); (4) either `reauthorize` and `resumeInstance`, or cancel the tasks and `retireInstance`. Every step is audited.
 
 ## Observability
 

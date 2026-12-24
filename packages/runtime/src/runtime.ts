@@ -490,12 +490,14 @@ export class AgentRuntime {
       this.noteOutage(err); // a heartbeat runs beside the ticks
       throw err;
     });
-    for (const id of fenced)
-      this.running
-        .get(id)
-        ?.controller.abort(
-          new AgentropyError('StaleRevision', 'Execution lease was lost'),
-        );
+    for (const id of fenced) {
+      const r = this.running.get(id);
+      if (!r || r.controller.signal.aborted) continue;
+      r.controller.abort(
+        new AgentropyError('StaleRevision', 'Execution lease was lost'),
+      );
+      this.guard(this.fence(id));
+    }
     for (const id of cancelled) {
       const r = this.running.get(id);
       if (r && !r.controller.signal.aborted)
@@ -1367,13 +1369,13 @@ export class AgentRuntime {
 
   /**
    * maxActivationMs elapsed (FEAT-037.2): abort the handler with `Timeout`; if it has not returned after the grace
-   * period, fence it as a lost lease (E8, then the task's retry policy). Its late result is discarded.
+   * period, fence it as a lost lease (E8, then the task's retry policy). Its late result is discarded. So is that of a
+   * handler that has been told to stop before, when its authority was revoked, and did not (FIX-099).
    */
   private async timeoutRunning(
     executionId: string,
     controller: AbortController,
   ): Promise<void> {
-    if (controller.signal.aborted) return;
     controller.abort(
       new AgentropyError('Timeout', 'Activation exceeded maxActivationMs'),
     );
@@ -1411,19 +1413,20 @@ export class AgentRuntime {
 
   /**
    * Gives an aborted handler its grace period and then, if it still has not returned, takes the execution away from it
-   * with `write` and frees its place in the pool; a late result is fenced by `applyDisposition`. A handler that has
-   * returned is not fenced, also not while its result waits for the store.
+   * with `write`, unless its lease is lost already, and frees its place in the pool; a late result is fenced by
+   * `applyDisposition`. A handler that has returned is not fenced, also not while its result waits for the store.
    */
   private async fence(
     executionId: string,
-    write: (tx: StoreTx) => Promise<void>,
+    write?: (tx: StoreTx) => Promise<void>,
   ): Promise<void> {
     const hangs = () => this.running.get(executionId)?.handling === true;
     await sleepUnref(this.o.cancelGraceMs);
-    await this.outlast(
-      () => this.store.transaction(write),
-      () => !hangs(),
-    );
+    if (write)
+      await this.outlast(
+        () => this.store.transaction(write),
+        () => !hangs(),
+      );
     if (hangs()) this.forget(executionId);
   }
 
