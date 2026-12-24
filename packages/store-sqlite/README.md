@@ -20,7 +20,7 @@ import { SqliteStore } from '@agentropy/store-sqlite';
 const store = new SqliteStore({ path: './agentropy.db' });
 ```
 
-Processes on the same host can share the file (keep it on a local disk). One writes at a time; the others wait up to `lockTimeoutMs` (default 30 seconds) with their event loop running, then the transaction fails with the retryable `Timeout`. Workers on several hosts need `@agentropy/store-postgres`.
+Processes on the same host can share the file (keep it on a local disk). One writes at a time; the others wait up to `lockTimeoutMs` (default 30 seconds) with their event loop running, then the transaction fails with the retryable `Timeout`. A full disk or an I/O error fails it with the retryable `ProviderUnavailable`, and nothing of it is kept. Workers on several hosts need `@agentropy/store-postgres`.
 
 ## Learn more
 

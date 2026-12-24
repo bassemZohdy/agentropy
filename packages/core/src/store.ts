@@ -142,8 +142,9 @@ export interface Store {
    * The store's own failures are Errors v1 codes, because the runtime acts on them (FIX-093): `ProviderUnavailable` or
    * `Timeout` while it cannot answer, which a worker waits out with the work it holds; `ProviderUnavailable` with
    * `reason: "closed"` once it is closed ({@link storeClosed}), which no waiting mends; `StaleRevision` with
-   * `reason: "serialization"` when it has given up on a conflict. An outage during the commit can hide that the
-   * commit succeeded.
+   * `reason: "serialization"` when it has given up on a conflict. A call of `tx` that meets such a failure throws it as
+   * well, and the transaction fails whatever `fn` makes of it. An outage during the commit can hide that the commit
+   * succeeded.
    */
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>;
   close(): Promise<void>;

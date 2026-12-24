@@ -1,5 +1,5 @@
 // FEAT-016.2: node:sqlite adapter — Store conformance, durable reopen, and a real process crash mid-transaction.
-// FIX-089: waiting for the write lock of another process, and typed errors.
+// FIX-089: waiting for the write lock of another process, and typed errors. FIX-100: errors inside a transaction.
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, writeFile } from 'node:fs/promises';
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import type { Store } from '@agentropy/core';
+import { AgentropyError, type Store } from '@agentropy/core';
 import { defineStoreConformance } from '@agentropy/testkit';
 import { describe, expect, it } from 'vitest';
 import { SqliteStore } from '../src/index.js';
@@ -242,6 +242,55 @@ describe('SqliteStore errors (FIX-089)', () => {
     limit(pages + 1_000);
     await fill();
     expect(await s.transaction((tx) => tx.find('tasks', {}))).toHaveLength(50);
+    await s.close();
+  });
+
+  /** A store whose disk is full for a large row, but has room for small ones in the pages it has. */
+  const fullStore = async () => {
+    const s = await fileStore();
+    const { db } = s as unknown as { db: DatabaseSync };
+    const { page_count } = db.prepare('PRAGMA page_count').get() as {
+      page_count: number;
+    };
+    db.exec(`PRAGMA max_page_count = ${page_count}`);
+    return s;
+  };
+  const large = { status: 'x'.repeat(200_000) };
+
+  it('FIX-100: a failure is typed already where it happens, so whoever wraps it passes the reason on', async () => {
+    const s = await fullStore();
+    await expect(
+      s.transaction(async (tx) => {
+        await tx.insert('tasks', 't1', large).catch((cause: unknown) => {
+          throw new AgentropyError('AuditCommitUnavailable', 'no audit', {
+            cause,
+          });
+        });
+      }),
+    ).rejects.toMatchObject({
+      code: 'AuditCommitUnavailable',
+      cause: { code: 'ProviderUnavailable', details: { sqliteCode: 13 } },
+    });
+    await s.close();
+  });
+
+  it('FIX-100: a callback that carries on after a failure commits nothing, although SQLite has rolled back already', async () => {
+    const s = await fullStore();
+    const later: string[] = [];
+    await expect(
+      s.transaction(async (tx) => {
+        await tx.insert('sessions', 's1', { n: 1 });
+        await tx.insert('tasks', 't1', large).catch(() => undefined);
+        await tx.insert('sessions', 's2', { n: 2 }).catch((err: unknown) => {
+          later.push((err as AgentropyError).code);
+        });
+      }),
+    ).rejects.toMatchObject({
+      code: 'ProviderUnavailable',
+      message: 'Database unavailable: database or disk is full',
+    });
+    expect(await s.transaction((tx) => tx.find('sessions', {}))).toEqual([]);
+    expect(later).toEqual(['ProviderUnavailable']);
     await s.close();
   });
 });

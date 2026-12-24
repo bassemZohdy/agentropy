@@ -247,9 +247,11 @@ export class SqliteStore implements Store {
     const queuedAt = performance.now();
     return this.mutex.run(async () => {
       if (this.closed) throw storeClosed();
+      this.failure = undefined;
       try {
         await this.withLock('BEGIN IMMEDIATE', queuedAt);
         const result = await fn(this.tx());
+        if (this.failure) throw this.failure; // the callback carried on after it
         await this.withLock('COMMIT', performance.now());
         return result;
       } catch (err) {
@@ -304,19 +306,38 @@ export class SqliteStore implements Store {
     return st;
   }
 
+  /** What the first statement that failed in the open transaction failed with. */
+  private failure: unknown;
+
+  /**
+   * Runs one statement of the callback. Its error is one of the contract from the start, because the callback may wrap
+   * it (FIX-100). The first one ends the transaction: after a full disk or an I/O error SQLite has rolled back by itself,
+   * and would commit every later statement on its own.
+   */
+  private run<T>(sql: string, use: (st: StatementSync) => T): T {
+    if (this.failure) throw this.failure;
+    try {
+      return use(this.prep(sql));
+    } catch (err) {
+      const error = fromSqlite(err);
+      if (error !== err) this.failure = error;
+      throw error;
+    }
+  }
+
   private nextSeq(): number {
-    return (
-      this.prep(
-        "UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value",
-      ).get() as { value: number }
-    ).value;
+    return this.run(
+      "UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value",
+      (st) => (st.get() as { value: number }).value,
+    );
   }
 
   private tx(): StoreTx {
     const get = <T>(c: CollectionName, id: string) => {
-      const r = this.prep(
+      const r = this.run(
         `SELECT id, revision, seq, value FROM ${table(c)} WHERE id = ?`,
-      ).get(id) as Row | undefined;
+        (st) => st.get(id) as Row | undefined,
+      );
       return r ? toDoc<T>(r) : undefined;
     };
     const write = (
@@ -338,14 +359,16 @@ export class SqliteStore implements Store {
           'value',
           ...fields.map(col),
         ].join(', ');
-        this.prep(
+        this.run(
           `INSERT INTO ${table(c)} (${cols}) VALUES (${['?', '?', '?', '?', ...fields.map(() => '?')].join(', ')})`,
-        ).run(
-          id,
-          revision,
-          seq,
-          json,
-          ...(Object.values(idx) as SQLInputValue[]),
+          (st) =>
+            st.run(
+              id,
+              revision,
+              seq,
+              json,
+              ...(Object.values(idx) as SQLInputValue[]),
+            ),
         );
       } else {
         const sets = [
@@ -353,11 +376,13 @@ export class SqliteStore implements Store {
           'value = ?',
           ...fields.map((f) => `${col(f)} = ?`),
         ].join(', ');
-        this.prep(`UPDATE ${table(c)} SET ${sets} WHERE id = ?`).run(
-          revision,
-          json,
-          ...(Object.values(idx) as SQLInputValue[]),
-          id,
+        this.run(`UPDATE ${table(c)} SET ${sets} WHERE id = ?`, (st) =>
+          st.run(
+            revision,
+            json,
+            ...(Object.values(idx) as SQLInputValue[]),
+            id,
+          ),
         );
       }
     };
@@ -393,7 +418,7 @@ export class SqliteStore implements Store {
         if (!cur) throw staleRevision(c, id, 'missing', expected);
         if (cur.revision !== expected)
           throw staleRevision(c, id, 'revision', expected, cur.revision);
-        this.prep(`DELETE FROM ${table(c)} WHERE id = ?`).run(id);
+        this.run(`DELETE FROM ${table(c)} WHERE id = ?`, (st) => st.run(id));
       },
       find: async <T, C extends CollectionName>(
         c: C,
@@ -453,9 +478,10 @@ export class SqliteStore implements Store {
           o.limit !== undefined
             ? `LIMIT ${Math.max(0, Math.floor(o.limit))}`
             : '';
-        const rows = this.prep(
+        const rows = this.run(
           `SELECT id, revision, seq, value FROM ${table(c)} ${where} ORDER BY ${order} ${limit}`,
-        ).all(...params) as unknown as Row[];
+          (st) => st.all(...params) as unknown as Row[],
+        );
         return rows.map((r) => toDoc<T>(r));
       },
     };
