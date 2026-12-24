@@ -16,7 +16,7 @@
 | Store | Version | Durability | Workers | How verified |
 |---|---|---|---|---|
 | `MemoryStore` | — | none | 1 | Tested: Store conformance |
-| `SqliteStore` (`node:sqlite`) | SQLite bundled with Node | durable-execution | several processes on one host (one writer at a time) | Tested: conformance, crash mid-transaction, three worker processes |
+| `SqliteStore` (`node:sqlite`) | SQLite bundled with Node | durable-execution | several processes on one host (one writer at a time; the others wait up to `lockTimeoutMs`, 30 s by default) | Tested: conformance, crash mid-transaction, three worker processes, a write lock held by another process, a full disk |
 | `PostgresStore` | PostgreSQL 17 server via node-postgres 8.23; PostgreSQL 18.6 via PGlite 0.5.10; other servers supporting `SERIALIZABLE`, advisory locks and `COLLATE "C"` are expected to work | durable-execution | many | Tested: Store conformance, contention and benchmarks on a PostgreSQL 17 server in CI (`postgres` job) and locally; PGlite in the offline suite. Throughput grows with workers since FEAT-032.3 and FEAT-032.5 ([server benchmarks](review/2026-11-06-postgres-server-benchmarks.md)) |
 
 ## Protocols and providers

@@ -409,7 +409,7 @@ Store adapter on node:sqlite. 3 exports.
 | Export | Kind | Source | Summary |
 |---|---|---|---|
 | `packageName` | const | [store-sqlite/src/index.ts](../packages/store-sqlite/src/index.ts) |  |
-| `SqliteStore` | class | [store-sqlite/src/index.ts](../packages/store-sqlite/src/index.ts) | Single-process SQLite store in WAL mode with synchronous=FULL. |
+| `SqliteStore` | class | [store-sqlite/src/index.ts](../packages/store-sqlite/src/index.ts) | SQLite store in WAL mode with synchronous=FULL, for one host. |
 | `SqliteStoreOptions` | interface | [store-sqlite/src/index.ts](../packages/store-sqlite/src/index.ts) |  |
 
 ## @agentropy/store-postgres

@@ -46,7 +46,7 @@ const app = createLocalApp({
 app.define(definition('reminder'), reminder);
 ```
 
-- **Store:** `SqliteStore` (one process) or `PostgresStore` (several workers, [ADR-0028](adr/0028-postgresql-store-adapter.md)).
+- **Store:** `SqliteStore` (one host) or `PostgresStore` (workers on several hosts, [ADR-0028](adr/0028-postgresql-store-adapter.md)).
 - **Policy:** every call is checked by your `PolicyDecisionPoint`; there is no allow-all default. The example's `SameTenantPolicy` allows calls inside the caller's tenant.
 - **Definition:** a versioned blueprint (`id`, `version`, profile, implementation binding, capabilities); `definition()` in `common.ts` fills the defaults.
 

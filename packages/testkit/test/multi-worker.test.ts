@@ -3,10 +3,11 @@
 // per-tenant concurrency limit, three real worker processes on one SQLite file, and policy cache invalidation
 // shared by every worker (FEAT-033.1).
 import { PGlite } from '@electric-sql/pglite';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   BUILTIN_PROFILES,
   type Agent,
@@ -534,8 +535,9 @@ describe('worker processes sharing one SQLite file (M3-02)', () => {
 
     const script = join(import.meta.dirname, 'fixtures', 'sqlite-worker.mjs');
     const barrier = await mkdtemp(join(tmpdir(), 'agentropy-mw-barrier-'));
+    const children: ChildProcess[] = [];
     const run = (n: number) =>
-      new Promise<{ code: number | null; out: string }>((resolve) => {
+      new Promise<void>((resolve, reject) => {
         const child = spawn(
           process.execPath,
           [script, path, `p${n}`, barrier, '3'],
@@ -543,13 +545,23 @@ describe('worker processes sharing one SQLite file (M3-02)', () => {
             stdio: ['ignore', 'pipe', 'pipe'],
           },
         );
+        children.push(child);
         let out = '';
         child.stdout.on('data', (d) => (out += d));
         child.stderr.on('data', (d) => (out += d));
-        child.on('close', (code) => resolve({ code, out }));
+        child.on('close', (code, signal) =>
+          code === 0
+            ? resolve()
+            : reject(new Error(`p${n} ended with ${code ?? signal}:\n${out}`)),
+        );
       });
-    const results = await Promise.all([run(1), run(2), run(3)]);
-    for (const r of results) expect(r.code, r.out).toBe(0);
+    try {
+      await Promise.all([run(1), run(2), run(3)]);
+    } finally {
+      // When one dies the others wait for it: at the barrier for good, later until its leases expire (60 s). End them,
+      // so the test fails at once with the output of the one that died instead of running into its own timeout.
+      for (const child of children) child.kill();
+    }
 
     const check = new SqliteStore({ path });
     const execs = (
@@ -571,6 +583,64 @@ describe('worker processes sharing one SQLite file (M3-02)', () => {
     expect(tasks.every((t) => t.value.status === 'completed')).toBe(true);
     await check.close();
   }, 60_000);
+
+  it('FIX-089: a tick waits for a lock taken between two of its leases instead of failing with work in hand', async () => {
+    const path = join(await mkdtemp(join(tmpdir(), 'agentropy-mw-')), 'db');
+    const app = createLocalApp({
+      store: new SqliteStore({ path }),
+      pdp: new FakePolicy(),
+      profiles: BUILTIN_PROFILES,
+    });
+    const other = new DatabaseSync(path); // a connection of its own, as another process has
+    let taken = false;
+    app.define(def, {
+      handle: async () => {
+        // The first task has started and the tick goes on to lease the second: take the lock between two of its
+        // transactions, and let it go by a timer.
+        while (!taken) {
+          try {
+            other.exec('BEGIN IMMEDIATE');
+            taken = true;
+            setTimeout(() => other.exec('COMMIT'), 300);
+          } catch {
+            await null;
+          }
+        }
+        return { kind: 'completed', output: null };
+      },
+    });
+    const instance = await app.createInstance(
+      {
+        definition: { id: 'worker', version: '1.0.0' },
+        ownerId: user('t-1').id,
+        idempotencyKey: 'i',
+      },
+      user('t-1'),
+    );
+    for (const key of ['a', 'b'])
+      await app.delegate(
+        {
+          target: { instanceId: instance.id },
+          input: {},
+          idempotencyKey: key,
+          correlationId: key,
+        },
+        user('t-1'),
+      );
+    const t0 = performance.now();
+    expect(await app.runtime.tick()).toBe(2);
+    expect(performance.now() - t0).toBeGreaterThan(200); // the lock was in the way
+    await app.runtime.idle();
+    const executions = await app.store.transaction((tx) =>
+      tx.find<{ state: string }>('executions', {}),
+    );
+    expect(executions.map((e) => e.value.state)).toEqual([
+      'succeeded',
+      'succeeded',
+    ]);
+    other.close();
+    await app.store.close();
+  });
 });
 
 describe('policy decision cache across workers (FEAT-033.1)', () => {

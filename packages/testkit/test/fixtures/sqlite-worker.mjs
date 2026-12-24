@@ -33,7 +33,7 @@ app.define(
   },
   {
     handle: async () => {
-      // Long enough that SQLite's busy back-off (up to 100 ms per wait) cannot let one process drain the queue.
+      // Longer than a waiting process pauses between tries for the write lock, so one cannot drain the queue alone.
       await new Promise((r) => setTimeout(r, 25));
       return { kind: 'completed', output: { workerId } };
     },
