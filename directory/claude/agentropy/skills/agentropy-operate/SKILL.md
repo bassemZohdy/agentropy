@@ -65,7 +65,7 @@ Prompts, personal data and credentials are redacted from telemetry by design. Do
 
 ## SLOs
 
-`docs/slo.md` lists the accepted targets, with an SQLite table and a PostgreSQL table. The PostgreSQL latency figures scale with the database round trip (an acceptance is about 36 sequential statements), so measure on your own network:
+`docs/slo.md` lists the accepted targets, with an SQLite table and a PostgreSQL table. The PostgreSQL latency figures scale with the database round trip (an acceptance takes about 10 round trips), so measure on your own network:
 
 Run the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, with its output shown. Set the environment variable `AGENTROPY_PG_URL` to your PostgreSQL address for the PostgreSQL table.
 
