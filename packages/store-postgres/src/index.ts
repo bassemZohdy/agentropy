@@ -18,6 +18,10 @@
  *   or written, are sent together in one statement before the next read that could see them or at commit; at
  *   commit that statement also draws the seq block when only inserts are buffered. A taken ID or a stale revision
  *   then fails the transaction at that point rather than at the call. An acceptance takes 10 round trips (was 17);
+ * - a statement that failed decides its transaction (FIX-093, FIX-094): PostgreSQL has ended it, so a conflict is retried
+ *   and nothing is reported as committed even if the callback caught the error or wrapped it in its own;
+ * - a connection that drops, cannot be made or gets no answer fails its transaction with `ProviderUnavailable` and is
+ *   not used again (FIX-093); the next transaction asks the pool for another one;
  * - indexed fields live in typed side columns (`n_<field>` numeric, `s_<field>` text in "C" collation) so equality,
  *   ranges and ordering behave exactly like the in-memory reference (nulls first, code-unit string order).
  */
@@ -28,6 +32,7 @@ import {
   STORE_COLLECTIONS,
   indexValues,
   staleRevision,
+  storeClosed,
   type CollectionName,
   type FindOptions,
   type IndexValue,
@@ -89,7 +94,7 @@ export interface PgResult<R> {
   affectedRows?: number;
 }
 
-/** One connection: `query(text, params)` with `$1…$n` placeholders. */
+/** One connection: `query(text, params)` with `$1…$n` placeholders. It gets one statement at a time. */
 export interface PgClient {
   query<R = Record<string, unknown>>(
     text: string,
@@ -109,11 +114,15 @@ export interface PostgresStoreOptions {
   client?: PgClient;
   /** Schema (namespace) holding Agentropy's tables. Default `agentropy`. */
   schema?: string;
-  /** Re-runs after a serialization failure or deadlock before giving up with StaleRevision. Default 8. */
+  /**
+   * Re-runs after a serialization failure or deadlock before giving up with StaleRevision. Default 32: transactions that
+   * all write one row, as those of a tenant do with its audit chain, lose about every second try while new ones keep
+   * coming, and a try more costs nothing unless it is needed.
+   */
   maxRetries?: number;
   /**
-   * From this re-run on, a retried transaction first takes a per-schema transaction-level advisory lock, so
-   * transactions that keep losing queue behind each other instead of colliding again. Default 2.
+   * From this re-run on, a retried transaction starts by taking a lock of its own per schema, so transactions that keep
+   * losing queue behind each other instead of colliding again. Default 2.
    */
   serializeRetriesAfter?: number;
   /**
@@ -130,9 +139,15 @@ export interface PostgresStoreOptions {
   /**
    * `SET LOCAL statement_timeout` for every transaction, in ms (default: the server's). A statement that runs longer
    * fails the transaction with `Timeout` instead of holding a connection (and, at commit, the seq lock) indefinitely.
+   *
+   * With a pool it also bounds the silence of a peer that is gone without closing the connection (a crashed machine, a
+   * cut network), 5 s later on either side (FIX-093): the adapter gives a statement up that gets no answer
+   * (`ProviderUnavailable`) instead of waiting until TCP does, which can take a quarter of an hour; and the server
+   * ends a transaction whose worker sends nothing more (`idle_in_transaction_session_timeout`), whose locks would
+   * otherwise stop the other workers until TCP does there, which can take two hours.
    */
   statementTimeoutMs?: number;
-  /** `SET LOCAL lock_timeout` for every transaction, in ms (default: the server's): waiting on a row lock fails with `Timeout`. */
+  /** `SET LOCAL lock_timeout` for every transaction, in ms (default: the server's): waiting longer on a lock fails with `Timeout`. */
   lockTimeoutMs?: number;
   /** Close the pool/client when the store closes. Default false (the caller owns the connection). */
   ownsConnection?: boolean;
@@ -144,7 +159,20 @@ export interface PostgresStoreOptions {
 }
 
 const RETRYABLE = new Set(['40001', '40P01']);
-const SQLSTATE = /^[0-9A-Z]{5}$/;
+/** Five characters, but none of Node's own codes of that length (`EPIPE`): no SQLSTATE class starts with an E. */
+const SQLSTATE = /^[0-9A-DF-Z][0-9A-Z]{4}$/;
+/**
+ * After an error of these, a connection is of no more use: the server has closed it (connection failures, shutdowns, its
+ * session limits), or is still a standby (a failover on its way), which takes no writes (25006) and no serializable
+ * transaction (0A000). By the time it could, the service may point to another server, which only a new connection reaches.
+ */
+const GONE = /^(08|57P|25P0[34]|25006|0A000)/;
+/** The database cannot be used for now: all of these, and resource and system failures. */
+const UNAVAILABLE = new RegExp(`${GONE.source}|^5[38]`);
+/** How much longer than `statementTimeoutMs`, when the server ends a statement by itself, each side waits for the other. */
+const SILENCE_GRACE_MS = 5_000;
+/** A Node.js timer shortens a longer delay to 1 ms, and the server refuses it. */
+const MAX_MS = 2 ** 31 - 1;
 const IDENT = /^[a-z_][a-z0-9_]{0,40}$/;
 
 interface Row {
@@ -174,17 +202,151 @@ const pgCode = (err: unknown) =>
  * classes become ProviderUnavailable (retryable), anything else Internal. Only the SQLSTATE is kept.
  */
 function fromSqlState(code: string): AgentropyError {
+  // Seen by the callback only: `transaction` runs it again.
+  if (RETRYABLE.has(code))
+    return new AgentropyError(
+      'StaleRevision',
+      'Transaction conflicts with a concurrent writer',
+      { details: { reason: 'serialization', sqlstate: code } },
+    );
   // statement_timeout (57014) and lock_timeout (55P03) are the adapter's own bounds: a retryable Timeout.
   if (code === '57014' || code === '55P03')
     return new AgentropyError('Timeout', 'Database operation timed out', {
       details: { sqlstate: code },
     });
-  const unavailable = /^(08|53|57P|58)/.test(code);
+  const unavailable = UNAVAILABLE.test(code);
   return new AgentropyError(
     unavailable ? 'ProviderUnavailable' : 'Internal',
-    unavailable ? 'Database unavailable' : 'Database error',
+    `${unavailable ? 'Database unavailable' : 'Database error'} (${code})`,
     { details: { sqlstate: code } },
   );
+}
+
+/**
+ * The database cannot be reached, or the connection to it broke. The driver's error stays the cause, for the
+ * operator's log: it says what to repair, holds no SQL, and an error's cause is never serialized.
+ */
+function unreachable(cause: unknown): AgentropyError {
+  const code = pgCode(cause);
+  return new AgentropyError(
+    'ProviderUnavailable',
+    `Database unavailable${code ? ` (${code})` : ''}`,
+    {
+      details: code
+        ? { [SQLSTATE.test(code) ? 'sqlstate' : 'code']: code }
+        : {},
+      cause,
+    },
+  );
+}
+
+/** Rejects when `answer` is overdue: `limitMs` and the grace have passed. Without a limit it is waited for. */
+function answered<T>(
+  answer: Promise<T>,
+  limitMs: number | undefined,
+): Promise<T> {
+  if (!limitMs) return answer;
+  return new Promise<T>((resolve, reject) => {
+    // Two timers, because a blocked event loop reaches a timer before it reads the answers that have come in: the
+    // grace starts when the loop runs again.
+    let timer = setTimeout(
+      () => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new AgentropyError(
+                'ProviderUnavailable',
+                'Database unavailable (no answer)',
+                { details: { reason: 'no-answer' } },
+              ),
+            ),
+          SILENCE_GRACE_MS,
+        );
+      },
+      Math.min(limitMs, MAX_MS),
+    );
+    void answer.finally(() => clearTimeout(timer)).then(resolve, reject);
+  });
+}
+
+/**
+ * A connection for the length of one transaction. It remembers what its statements ran into, so that nothing the
+ * callback does with an error can hide it from the transaction (FIX-094), and whether it can be used again (FIX-093).
+ */
+class Connection implements PgClient {
+  /** The first statement that failed ended the transaction: later ones only say so. */
+  failure?: { error: AgentropyError; sqlstate?: string };
+  /** The connection is gone, or in a state nobody knows: no further statement, and not back to the pool. */
+  lost = false;
+  private last: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly client: PgClient,
+    /** The only connection there is: it serves the next transaction whatever happened to this one. */
+    private readonly alone: boolean,
+    private readonly limitMs?: number,
+  ) {}
+
+  /** Sends one statement at a time, also when a callback asks for several at once: the limit is one statement's. */
+  query<R>(text: string, params?: unknown[]): Promise<PgResult<R>> {
+    const result = this.last.then(() => this.send<R>(text, params));
+    this.last = result.catch(() => undefined);
+    return result;
+  }
+
+  private async send<R>(
+    text: string,
+    params?: unknown[],
+  ): Promise<PgResult<R>> {
+    if (this.lost) throw this.failure!.error;
+    try {
+      return await answered(this.client.query<R>(text, params), this.limitMs);
+    } catch (err) {
+      throw this.failed(err);
+    }
+  }
+
+  /** What a statement, or the connection between two statements, failed with, as an error of the contract. */
+  failed(err: unknown): AgentropyError {
+    const code = pgCode(err);
+    const sqlstate = code && SQLSTATE.test(code) ? code : undefined;
+    const error =
+      err instanceof AgentropyError
+        ? err
+        : sqlstate
+          ? fromSqlState(sqlstate)
+          : // The driver refused the statement itself (a value it cannot send); anything else came from the connection.
+            err instanceof TypeError || err instanceof RangeError
+            ? new AgentropyError('Internal', 'Database error', { cause: err })
+            : unreachable(err);
+    this.failure ??= { error, ...(sqlstate ? { sqlstate } : {}) };
+    if (!sqlstate || GONE.test(sqlstate)) this.lost = true;
+    return error;
+  }
+
+  /**
+   * Ends a transaction that failed. A lost connection of a pool is thrown away, which ends it too; the only one there is
+   * has to be told. If not even that works, the connection stays lost.
+   */
+  async rollback(): Promise<void> {
+    if (this.lost && !this.alone) return;
+    this.lost = false;
+    await this.query('ROLLBACK').catch(() => {
+      this.lost = true;
+    });
+  }
+
+  /** SQLSTATE of a conflict with a concurrent writer that ended the transaction. */
+  get conflict(): string | undefined {
+    const code = this.failure?.sqlstate;
+    return code && RETRYABLE.has(code) ? code : undefined;
+  }
+}
+
+/** What a connection of node-postgres is besides the port: an event emitter, whose unhandled `error` ends the process. */
+interface MayDrop {
+  on?(event: 'error', listener: (err: unknown) => void): unknown;
+  removeListener?(event: 'error', listener: (err: unknown) => void): unknown;
 }
 
 /** PostgreSQL store. Durable when the database is; HA is the database's concern (ADR-0028). */
@@ -194,6 +356,8 @@ export class PostgresStore implements Store {
   private readonly maxRetries: number;
   /** Serializes transactions when only one connection is available. */
   private readonly mutex = new AsyncMutex();
+  /** The last transaction of a lone client could not be ended and may still be open. */
+  private unended = false;
   private ready?: Promise<void>;
   private closed = false;
   /**
@@ -203,18 +367,27 @@ export class PostgresStore implements Store {
    * scans; pooled connections do so per transaction, in the same round trip as BEGIN. A single client serializes
    * transactions itself and needs nothing.
    */
-  private async beginTransaction(db: PgClient): Promise<void> {
+  private async beginTransaction(
+    db: Connection,
+    queued: boolean,
+  ): Promise<void> {
     const begin = 'BEGIN ISOLATION LEVEL SERIALIZABLE';
     const settings: string[] = [];
     if (this.o.pool && this.o.preferIndexScans !== false)
       settings.push('SET LOCAL enable_seqscan = off');
-    // Integers only: the values are interpolated into SQL.
-    for (const [name, ms] of [
-      ['statement_timeout', this.o.statementTimeoutMs],
-      ['lock_timeout', this.o.lockTimeoutMs],
-    ] as const)
-      if (ms !== undefined)
-        settings.push(`SET LOCAL ${name} = ${Math.max(0, Math.floor(ms))}`);
+    settings.push(
+      ...this.limit('statement_timeout', this.o.statementTimeoutMs),
+      ...this.limit('lock_timeout', this.o.lockTimeoutMs),
+      ...this.idleLimit(),
+    );
+    // The queue of the transactions that keep losing. The mode only excludes itself, so readers and writers of the table
+    // pass. LOCK TABLE takes no snapshot, so whoever gets its turn sees what the one before it has committed; and unlike
+    // a session's advisory lock it ends with the transaction, so neither a worker that vanishes nor a pooler that gives
+    // the next statement to another connection can leave it behind (FIX-096).
+    if (queued)
+      settings.push(
+        `LOCK TABLE "${this.schema}".schema_migrations IN SHARE UPDATE EXCLUSIVE MODE`,
+      );
     if (!settings.length) {
       await db.query(begin);
       return;
@@ -226,17 +399,34 @@ export class PostgresStore implements Store {
         this.multiStatement = true;
         return;
       } catch (err) {
-        if (this.multiStatement === true) throw err;
-        this.multiStatement = false;
+        if (this.multiStatement === true || db.lost) throw err;
+        delete db.failure; // perhaps only the driver, which takes one statement at a time
       }
     }
     await db.query(begin);
     for (const setting of settings) await db.query(setting);
+    this.multiStatement = false;
   }
   private multiStatement?: boolean;
 
-  private get retryLockKey() {
-    return `agentropy-retry:${this.schema}`;
+  /** The statement that sets a time limit for the transaction, if there is one. An integer: it becomes part of the SQL. */
+  private limit(name: string, ms: number | undefined): string[] {
+    return ms === undefined
+      ? []
+      : [
+          `SET LOCAL ${name} = ${Math.min(Math.max(0, Math.floor(ms)), MAX_MS)}`,
+        ];
+  }
+
+  /** How long the server keeps the transaction, and its locks, of a worker that sends nothing more. */
+  private idleLimit(): string[] {
+    const { pool, statementTimeoutMs } = this.o;
+    return this.limit(
+      'idle_in_transaction_session_timeout',
+      pool && statementTimeoutMs
+        ? statementTimeoutMs + SILENCE_GRACE_MS
+        : undefined,
+    );
   }
 
   constructor(private readonly o: PostgresStoreOptions) {
@@ -251,7 +441,7 @@ export class PostgresStore implements Store {
         'InvalidConfiguration',
         `Invalid schema name ${this.schema}`,
       );
-    this.maxRetries = o.maxRetries ?? 8;
+    this.maxRetries = o.maxRetries ?? 32;
   }
 
   private t(c: CollectionName) {
@@ -263,6 +453,7 @@ export class PostgresStore implements Store {
     this.ready ??= this.withConnection(async (db) => {
       await db.query('BEGIN');
       try {
+        for (const setting of this.idleLimit()) await db.query(setting);
         // One migrator at a time across every worker sharing the database.
         await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
           `agentropy-migrate:${this.schema}`,
@@ -287,7 +478,7 @@ export class PostgresStore implements Store {
         await this.evolve(db);
         await db.query('COMMIT');
       } catch (err) {
-        await db.query('ROLLBACK').catch(() => undefined);
+        await db.rollback();
         throw err;
       }
     }).catch((err) => {
@@ -522,72 +713,74 @@ export class PostgresStore implements Store {
       );
   }
 
-  private async withConnection<T>(fn: (db: PgClient) => Promise<T>) {
-    if (this.o.client) return this.mutex.run(() => fn(this.o.client!));
-    const conn = await this.o.pool!.connect();
-    let broken = false;
+  /** `limitMs` is how long the server lets a statement run; see {@link answered}. A lone client has no successor. */
+  private async withConnection<T>(
+    fn: (db: Connection) => Promise<T>,
+    limitMs?: number,
+  ): Promise<T> {
+    if (this.o.client)
+      return this.mutex.run(async () => {
+        const db = new Connection(this.o.client!, true);
+        // Left open, the last transaction would be committed together with the next one.
+        if (this.unended) await db.query('ROLLBACK');
+        this.unended = false;
+        try {
+          return await fn(db);
+        } finally {
+          this.unended = db.lost;
+        }
+      });
+    const client = await this.connect();
+    const db = new Connection(client, false, limitMs);
+    // The pool listens only while a connection is idle. Without a listener of its own, a connection that drops while a
+    // transaction holds it (a database restart) ends the process, and every replica goes at once (FIX-093).
+    const onError = (err: unknown) => void db.failed(err);
+    client.on?.('error', onError);
     try {
-      return await fn(conn);
-    } catch (err) {
-      // A connection that failed mid-protocol is not returned to the pool.
-      broken = pgCode(err) === undefined && !(err instanceof AgentropyError);
-      throw err;
+      return await fn(db);
     } finally {
-      conn.release(broken);
+      client.release(db.lost);
+      client.removeListener?.('error', onError); // the pool's own listener is back
+    }
+  }
+
+  private async connect(): Promise<
+    Awaited<ReturnType<PgPool['connect']>> & MayDrop
+  > {
+    try {
+      return await this.o.pool!.connect();
+    } catch (err) {
+      if (err instanceof AgentropyError) throw err;
+      // A pool its owner has ended gives no connection ever again.
+      if ((this.o.pool as { ending?: boolean }).ending) throw storeClosed();
+      throw unreachable(err);
     }
   }
 
   async transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
-    if (this.closed)
-      throw new AgentropyError('ProviderUnavailable', 'Store is closed');
+    if (this.closed) throw storeClosed();
     await this.migrate();
     for (let attempt = 0; ; attempt++) {
+      let conflict: string | undefined;
       try {
         return await this.withConnection(async (db) => {
-          // Taken before BEGIN: a SERIALIZABLE snapshot starts at the first statement, so waiting inside the
-          // transaction would hand the winner of the queue a stale snapshot.
-          const queued = attempt >= (this.o.serializeRetriesAfter ?? 2);
-          if (queued)
-            await db.query('SELECT pg_advisory_lock(hashtext($1))', [
-              this.retryLockKey,
-            ]);
           try {
-            await this.beginTransaction(db);
-            try {
-              const st: TxState = {
-                inserted: [],
-                rows: new Map(),
-                pending: new Map(),
-                known: new Map(),
-              };
-              const result = await fn(this.tx(db, st));
-              const first = await this.flush(db, st, true);
-              await db.query('COMMIT');
-              if (first !== undefined)
-                for (const row of st.inserted)
-                  for (const doc of row.docs) doc.seq = first + row.k;
-              return result;
-            } catch (err) {
-              await db.query('ROLLBACK').catch(() => undefined);
-              throw err;
-            }
+            return await this.attempt(
+              db,
+              fn,
+              attempt >= (this.o.serializeRetriesAfter ?? 2),
+            );
           } finally {
-            if (queued)
-              await db.query('SELECT pg_advisory_unlock(hashtext($1))', [
-                this.retryLockKey,
-              ]);
+            conflict = db.conflict;
           }
-        });
+        }, this.o.statementTimeoutMs);
       } catch (err) {
-        if (err instanceof AgentropyError) throw err;
-        const code = pgCode(err);
-        if (!code || !SQLSTATE.test(code)) throw err;
-        if (!RETRYABLE.has(code)) throw fromSqlState(code);
+        if (!conflict) throw err;
         const exhausted = attempt >= this.maxRetries;
         this.o.telemetry?.count(METRICS.storeConflicts, 1, {
           'agentropy.store.adapter': 'postgres',
           'agentropy.store.outcome': exhausted ? 'exhausted' : 'retried',
-          'agentropy.store.sqlstate': code,
+          'agentropy.store.sqlstate': conflict,
         });
         if (exhausted)
           throw new AgentropyError(
@@ -599,6 +792,35 @@ export class PostgresStore implements Store {
           setTimeout(r, Math.random() * 5 * 2 ** Math.min(attempt, 5)),
         );
       }
+    }
+  }
+
+  /** `BEGIN … COMMIT` around the callback, or `ROLLBACK`. */
+  private async attempt<T>(
+    db: Connection,
+    fn: (tx: StoreTx) => Promise<T>,
+    queued: boolean,
+  ): Promise<T> {
+    try {
+      await this.beginTransaction(db, queued);
+      const st: TxState = {
+        inserted: [],
+        rows: new Map(),
+        pending: new Map(),
+        known: new Map(),
+      };
+      const result = await fn(this.tx(db, st));
+      // The callback carried on after an error. The server did not: it would answer COMMIT by rolling back.
+      if (db.failure) throw db.failure.error;
+      const first = await this.flush(db, st, true);
+      await db.query('COMMIT');
+      if (first !== undefined)
+        for (const row of st.inserted)
+          for (const doc of row.docs) doc.seq = first + row.k;
+      return result;
+    } catch (err) {
+      await db.rollback();
+      throw err;
     }
   }
 

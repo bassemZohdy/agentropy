@@ -136,7 +136,15 @@ export interface StoreTx {
 export interface Store {
   /** Durability the adapter itself provides across a process restart. */
   readonly durability: 'none' | 'durable-acceptance' | 'durable-execution';
-  /** Runs `fn` atomically. A thrown error rolls back every write made through `tx`. */
+  /**
+   * Runs `fn` atomically. A thrown error rolls back every write made through `tx`.
+   *
+   * The store's own failures are Errors v1 codes, because the runtime acts on them (FIX-093): `ProviderUnavailable` or
+   * `Timeout` while it cannot answer, which a worker waits out with the work it holds; `ProviderUnavailable` with
+   * `reason: "closed"` once it is closed ({@link storeClosed}), which no waiting mends; `StaleRevision` with
+   * `reason: "serialization"` when it has given up on a conflict. An outage during the commit can hide that the
+   * commit succeeded.
+   */
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
@@ -179,6 +187,12 @@ export const staleRevision = (
     },
   });
 
+/** A store that has been closed. `reason: "closed"` tells it from an outage: waiting does not help. */
+export const storeClosed = () =>
+  new AgentropyError('ProviderUnavailable', 'Store is closed', {
+    details: { reason: 'closed' },
+  });
+
 /** A FIFO async mutex: transactions on one store never interleave. */
 export class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
@@ -212,8 +226,7 @@ export class MemoryStore implements Store {
 
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
     return this.mutex.run(async () => {
-      if (this.closed)
-        throw new AgentropyError('ProviderUnavailable', 'Store is closed');
+      if (this.closed) throw storeClosed();
       // Rolling back replays an undo log of what this transaction changed, newest first, instead of copying the
       // whole store before every transaction: the cost follows the documents touched. Stored documents are never
       // modified in place (a write replaces the object), so keeping the previous object is enough.

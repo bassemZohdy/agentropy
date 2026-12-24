@@ -166,7 +166,7 @@ describe('PostgresStore', () => {
     let locks = 0;
     const flaky: PgClient = {
       query: async (text, params) => {
-        if (text.includes('pg_advisory_lock(')) locks++;
+        if (text.startsWith('LOCK TABLE')) locks++;
         if (text === 'COMMIT' && failCommits-- > 0) {
           await db.query('ROLLBACK');
           throw Object.assign(new Error('could not serialize access'), {
@@ -246,7 +246,7 @@ describe('PostgresStore', () => {
       );
     expect(err).toMatchObject({
       code: 'Internal',
-      message: 'Database error',
+      message: 'Database error (42703)',
       details: { sqlstate: '42703' },
     });
     expect(JSON.stringify(err)).not.toContain('secret_column');

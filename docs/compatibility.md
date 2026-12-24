@@ -17,7 +17,7 @@
 |---|---|---|---|---|
 | `MemoryStore` | — | none | 1 | Tested: Store conformance |
 | `SqliteStore` (`node:sqlite`) | SQLite bundled with Node | durable-execution | several processes on one host (one writer at a time; the others wait up to `lockTimeoutMs`, 30 s by default) | Tested: conformance, crash mid-transaction, three worker processes, a write lock held by another process, a full disk |
-| `PostgresStore` | PostgreSQL 17 server via node-postgres 8.23; PostgreSQL 19.0 via PGlite 0.6.3; other servers supporting `SERIALIZABLE`, advisory locks and `COLLATE "C"` are expected to work | durable-execution | many | Tested: Store conformance, contention and benchmarks on a PostgreSQL 17 server in CI (`postgres` job) and locally; PGlite in the offline suite. Throughput grows with workers since FEAT-032.3 and FEAT-032.5 ([server benchmarks](review/2026-11-06-postgres-server-benchmarks.md)) |
+| `PostgresStore` | PostgreSQL 17 server via node-postgres 8.23; PostgreSQL 19.0 via PGlite 0.6.3; other servers supporting `SERIALIZABLE`, advisory locks and `COLLATE "C"` are expected to work | durable-execution | many | Tested: Store conformance, contention, connections the server ends, a worker that falls silent in a transaction, and benchmarks on a PostgreSQL 17 server in CI (`postgres` job) and locally; PGlite in the offline suite; the server suite also passed through PgBouncer 1.22 in transaction mode (by hand, 2026-12-24; an offline test checks that every statement belongs to a transaction). Throughput grows with workers since FEAT-032.3 and FEAT-032.5 ([server benchmarks](review/2026-11-06-postgres-server-benchmarks.md)) |
 
 ## Protocols and providers
 
@@ -53,7 +53,7 @@
 | [Errors v1](contracts/errors-v1.md) | 2 |
 | [Agent Implementation v1](contracts/agent-implementation-v1.md) | 1 |
 | [Observability v1](contracts/observability-v1.md) | 7 |
-| [Runtime contract](runtime-contract.md) | 12 |
+| [Runtime contract](runtime-contract.md) | 13 |
 | [Messaging contract](messaging-contract.md) | 5 |
 
 Store schema version 1 (`SqliteStore`) and 2 (`PostgresStore`, commit-ordered `seq`, FEAT-032.3), each with additive evolution (new collections and index fields are created and backfilled on start); a database written by a newer release is refused ([ADR-0029](adr/0029-upgrades-and-version-migration.md)).

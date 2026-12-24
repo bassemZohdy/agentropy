@@ -1,5 +1,5 @@
 /** Reusable Store conformance suite (ADR-0017): every adapter (memory, SQLite, later PostgreSQL) must pass it. */
-import { isAgentropyError, type Store } from '@agentropy/core';
+import { AgentropyError, isAgentropyError, type Store } from '@agentropy/core';
 import type { TestApi } from './communication.js';
 
 async function code(p: Promise<unknown>): Promise<string> {
@@ -302,6 +302,46 @@ export function defineStoreConformance(
       },
     );
 
+    t.it(
+      'a transaction that conflicts is run again whatever its callback makes of the conflict',
+      async () => {
+        const s = await o.create();
+        await s.transaction((tx) => tx.insert('sessions', 'counter', { n: 0 }));
+        const add = (i: number, hide: (cause: unknown) => void) =>
+          s.transaction(async (tx) => {
+            try {
+              const cur = (await tx.get<{ n: number }>('sessions', 'counter'))!;
+              await tx.update('sessions', 'counter', cur.revision, {
+                n: cur.value.n + 1,
+              });
+              await tx.find('sessions', {}); // a buffered update is sent, and loses, at the latest here
+            } catch (cause) {
+              hide(cause);
+            }
+            await tx.insert('effects', `e${i}`, { taskId: 't' });
+          });
+        await Promise.all(
+          Array.from({ length: 8 }, (_, i) =>
+            add(i, (cause) => {
+              // Every second one reports it in its own words, as an audit write does; the others carry on as if it
+              // had not happened.
+              if (i % 2)
+                throw new AgentropyError('AuditCommitUnavailable', 'no audit', {
+                  cause,
+                });
+            }),
+          ),
+        );
+        t.expect(
+          await s.transaction(async (tx) => [
+            (await tx.get<{ n: number }>('sessions', 'counter'))?.value.n,
+            (await tx.find('effects', {})).length,
+          ]),
+        ).toEqual([8, 8]);
+        await s.close();
+      },
+    );
+
     t.it('non-scalar indexed fields are rejected', async () => {
       const s = await o.create();
       t.expect(
@@ -312,6 +352,18 @@ export function defineStoreConformance(
         ),
       ).toBe('Internal');
       await s.close();
+    });
+
+    t.it('a closed store says that it is closed, not away', async () => {
+      const s = await o.create();
+      await s.transaction((tx) => tx.insert('sessions', 's1', {}));
+      await s.close();
+      const err: unknown = await s
+        .transaction((tx) => tx.get('sessions', 's1'))
+        .catch((e: unknown) => e);
+      t.expect(
+        isAgentropyError(err) ? [err.code, err.details] : 'non-agentropy',
+      ).toEqual(['ProviderUnavailable', { reason: 'closed' }]);
     });
 
     if (o.reopen) {

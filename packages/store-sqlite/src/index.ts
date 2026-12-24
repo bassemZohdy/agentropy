@@ -10,6 +10,7 @@ import {
   STORE_COLLECTIONS,
   indexValues,
   staleRevision,
+  storeClosed,
   type CollectionName,
   type FindOptions,
   type Store,
@@ -245,8 +246,7 @@ export class SqliteStore implements Store {
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
     const queuedAt = performance.now();
     return this.mutex.run(async () => {
-      if (this.closed)
-        throw new AgentropyError('ProviderUnavailable', 'Store is closed');
+      if (this.closed) throw storeClosed();
       try {
         await this.withLock('BEGIN IMMEDIATE', queuedAt);
         const result = await fn(this.tx());
