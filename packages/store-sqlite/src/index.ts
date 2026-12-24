@@ -23,26 +23,103 @@ const SCHEMA_VERSION = 1;
 const table = (c: CollectionName) => `"c_${c}"`;
 const col = (field: string) => `"i_${field}"`;
 
-function migrate(db: DatabaseSync): void {
-  db.exec(
-    'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)',
+/** Another connection holds the lock (SQLite primary result code). */
+const SQLITE_BUSY = 5;
+/** The file or its disk cannot be used now: PERM, NOMEM, READONLY, IOERR, FULL, CANTOPEN, PROTOCOL. */
+const UNAVAILABLE = new Set([3, 7, 8, 10, 13, 14, 15]);
+
+/** SQLite's result code of an error thrown by node:sqlite (the low byte is the primary code); undefined for any other. */
+function sqliteCode(err: unknown): number | undefined {
+  const e = err as { code?: unknown; errcode?: unknown } | null | undefined;
+  return e?.code === 'ERR_SQLITE_ERROR' && typeof e.errcode === 'number'
+    ? e.errcode
+    : undefined;
+}
+
+const isBusy = (err: unknown) =>
+  ((sqliteCode(err) ?? 0) & 0xff) === SQLITE_BUSY;
+
+/**
+ * SQLite errors never leave the adapter raw (a message can carry SQL text), as in the PostgreSQL adapter: a lock another
+ * process keeps past `lockTimeoutMs` is a retryable Timeout, a file or disk that cannot be used ProviderUnavailable
+ * (retryable), anything else Internal. Only the result code and SQLite's fixed description of it are kept.
+ */
+function fromSqlite(err: unknown): unknown {
+  const code = sqliteCode(err);
+  if (code === undefined) return err;
+  const details = { sqliteCode: code };
+  if (isBusy(err))
+    return new AgentropyError(
+      'Timeout',
+      'Timed out waiting for the database lock',
+      { details },
+    );
+  const text = (err as { errstr?: unknown }).errstr;
+  const unavailable = UNAVAILABLE.has(code & 0xff);
+  return new AgentropyError(
+    unavailable ? 'ProviderUnavailable' : 'Internal',
+    `${unavailable ? 'Database unavailable' : 'Database error'}${typeof text === 'string' ? `: ${text}` : ''}`,
+    { details },
   );
-  db.exec(
-    'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)',
-  );
-  db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', 0)");
-  const applied = db
-    .prepare('SELECT MAX(version) AS v FROM schema_migrations')
-    .get() as { v: number | null };
-  if ((applied.v ?? 0) > SCHEMA_VERSION) {
-    throw new AgentropyError(
-      'IncompatibleVersion',
-      `Database schema ${applied.v} is newer than this adapter (${SCHEMA_VERSION})`,
-      { details: { kind: 'store-schema' } },
+}
+
+/**
+ * How long to wait before trying for the lock again. SQLite has no queue for it, so a waiter only gets the lock by
+ * trying while it is free, and a process that writes without a break leaves it free for moments only: short random
+ * pauses keep the waiter from starving (SQLite's own busy wait grows to 100 ms between tries).
+ */
+const pauseMs = (attempt: number) =>
+  1 + Math.random() * Math.min(2 ** attempt, 10);
+
+/** Runs `step` of the constructor, which cannot wait on the event loop, until the lock is free or the time is up. */
+function whenUnlocked(lockTimeoutMs: number, step: () => void): void {
+  const deadline = performance.now() + lockTimeoutMs;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return step();
+    } catch (err) {
+      if (!isBusy(err) || performance.now() >= deadline) throw err;
+    }
+    Atomics.wait(
+      new Int32Array(new SharedArrayBuffer(4)),
+      0,
+      0,
+      pauseMs(attempt),
     );
   }
-  db.exec('BEGIN IMMEDIATE');
+}
+
+/** Ends a failed transaction and never throws, so the failure that ended it is the one reported. */
+function rollback(db: DatabaseSync): void {
   try {
+    // SQLite has rolled back by itself after some failures (a full disk, an I/O error).
+    if (db.isTransaction) db.exec('ROLLBACK');
+  } catch {
+    // The connection reports its own state on the next statement.
+  }
+}
+
+/** Creates or evolves the schema in one transaction, so processes that start together on one file take turns. */
+function migrate(db: DatabaseSync, lockTimeoutMs: number): void {
+  whenUnlocked(lockTimeoutMs, () => db.exec('BEGIN IMMEDIATE'));
+  try {
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)',
+    );
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)',
+    );
+    db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', 0)");
+    const applied = db
+      .prepare('SELECT MAX(version) AS v FROM schema_migrations')
+      .get() as { v: number | null };
+    if ((applied.v ?? 0) > SCHEMA_VERSION) {
+      throw new AgentropyError(
+        'IncompatibleVersion',
+        `Database schema ${applied.v} is newer than this adapter (${SCHEMA_VERSION})`,
+        { details: { kind: 'store-schema' } },
+      );
+    }
     for (const [c, fields] of Object.entries(STORE_COLLECTIONS) as [
       CollectionName,
       readonly string[],
@@ -58,14 +135,14 @@ function migrate(db: DatabaseSync): void {
           `CREATE INDEX IF NOT EXISTS "x_${c}_${f}" ON ${table(c)} (${col(f)}, seq)`,
         );
     }
-    db.exec('COMMIT');
+    db.exec(
+      `INSERT OR IGNORE INTO schema_migrations (version) VALUES (${SCHEMA_VERSION})`,
+    );
+    whenUnlocked(lockTimeoutMs, () => db.exec('COMMIT'));
   } catch (err) {
-    db.exec('ROLLBACK');
+    rollback(db);
     throw err;
   }
-  db.exec(
-    `INSERT OR IGNORE INTO schema_migrations (version) VALUES (${SCHEMA_VERSION})`,
-  );
 }
 
 /**
@@ -114,44 +191,96 @@ const toDoc = <T>(r: Row): StoredDocument<T> => ({
 export interface SqliteStoreOptions {
   /** File path, or ":memory:" (then durability is "none"). */
   path: string;
+  /**
+   * How long a transaction waits while another process holds the file's write lock, in ms (default 30,000; 0 tries
+   * once). The wait leaves the event loop free. A transaction still waiting then fails with the retryable `Timeout`,
+   * as with `lockTimeoutMs` of the PostgreSQL adapter. Opening the store waits as long, but blocks: it is synchronous.
+   */
+  lockTimeoutMs?: number;
 }
 
 /**
- * Single-process SQLite store in WAL mode with synchronous=FULL. One `transaction` = one
- * `BEGIN IMMEDIATE … COMMIT`; transactions are serialized by an in-process mutex. Not HA (ADR-0017).
+ * SQLite store in WAL mode with synchronous=FULL, for one host. One `transaction` = one `BEGIN IMMEDIATE … COMMIT`;
+ * transactions are serialized by an in-process mutex and, between processes sharing the file, by SQLite's write
+ * lock. Not HA (ADR-0017).
  */
 export class SqliteStore implements Store {
   readonly durability: Store['durability'];
   private readonly db: DatabaseSync;
   private readonly mutex = new AsyncMutex();
+  private readonly lockTimeoutMs: number;
+  /** When this process last held the write lock (monotonic ms). */
+  private lastHeld = 0;
   private closed = false;
 
   constructor(options: SqliteStoreOptions) {
-    this.db = new DatabaseSync(options.path);
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 30_000;
+    if (!Number.isSafeInteger(this.lockTimeoutMs) || this.lockTimeoutMs < 0)
+      throw new AgentropyError(
+        'InvalidConfiguration',
+        'lockTimeoutMs must be a non-negative integer',
+      );
     this.durability =
       options.path === ':memory:' ? 'none' : 'durable-execution';
-    this.db.exec('PRAGMA journal_mode = WAL');
-    this.db.exec('PRAGMA synchronous = FULL');
-    this.db.exec('PRAGMA busy_timeout = 5000');
-    // The WAL file shrinks back after a burst of writes instead of staying at its high-water mark.
-    this.db.exec('PRAGMA journal_size_limit = 67108864');
-    migrate(this.db);
+    let db: DatabaseSync | undefined;
+    try {
+      // No busy_timeout: SQLite would sleep inside the call and stop this process's timers, lease heartbeat and
+      // requests for as long. `whenUnlocked` and `withLock` wait instead.
+      const opened = (db = new DatabaseSync(options.path));
+      whenUnlocked(this.lockTimeoutMs, () => {
+        // Switching a new file to WAL, or being the first to open a file that is in WAL mode, needs the file alone.
+        opened.exec('PRAGMA journal_mode = WAL');
+        opened.exec('PRAGMA synchronous = FULL');
+        // The WAL file shrinks back after a burst of writes instead of staying at its high-water mark.
+        opened.exec('PRAGMA journal_size_limit = 67108864');
+      });
+      migrate(db, this.lockTimeoutMs);
+    } catch (err) {
+      db?.close();
+      throw fromSqlite(err);
+    }
+    this.db = db;
   }
 
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
+    const queuedAt = performance.now();
     return this.mutex.run(async () => {
       if (this.closed)
         throw new AgentropyError('ProviderUnavailable', 'Store is closed');
-      this.db.exec('BEGIN IMMEDIATE');
       try {
+        await this.withLock('BEGIN IMMEDIATE', queuedAt);
         const result = await fn(this.tx());
-        this.db.exec('COMMIT');
+        await this.withLock('COMMIT', performance.now());
         return result;
       } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
+        rollback(this.db);
+        throw fromSqlite(err);
       }
     });
+  }
+
+  /**
+   * Runs BEGIN or COMMIT, trying again while another process holds the lock (a COMMIT only waits where the file could
+   * not be switched to WAL). The time counts from `askedAt`, or from when this process last had the lock if that was
+   * later: while the lock stays taken, transactions queued behind each other run out of time together instead of
+   * one full wait after the other.
+   */
+  private async withLock(
+    sql: 'BEGIN IMMEDIATE' | 'COMMIT',
+    askedAt: number,
+  ): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.db.exec(sql);
+        this.lastHeld = performance.now();
+        return;
+      } catch (err) {
+        const since = Math.max(askedAt, this.lastHeld);
+        if (!isBusy(err) || performance.now() - since >= this.lockTimeoutMs)
+          throw err;
+      }
+      await new Promise((r) => setTimeout(r, pauseMs(attempt)));
+    }
   }
 
   async close(): Promise<void> {

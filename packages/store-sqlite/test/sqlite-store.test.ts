@@ -1,10 +1,13 @@
 // FEAT-016.2: node:sqlite adapter — Store conformance, durable reopen, and a real process crash mid-transaction.
+// FIX-089: waiting for the write lock of another process, and typed errors.
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import type { Store } from '@agentropy/core';
 import { defineStoreConformance } from '@agentropy/testkit';
 import { describe, expect, it } from 'vitest';
@@ -102,6 +105,143 @@ await s.transaction(async (tx) => {
         tx.find('tasks', { where: { secret: 'x' } as never }),
       ),
     ).rejects.toMatchObject({ code: 'Internal' });
+    await s.close();
+  });
+});
+
+describe('SqliteStore and the write lock of another process (FIX-089)', () => {
+  /** A connection of its own, as another process has: SQLite locks the file between connections. */
+  const connect = (s: Store) => new DatabaseSync(paths.get(s)!);
+
+  it('waits for the lock while the event loop keeps running', async () => {
+    const s = await fileStore();
+    const other = connect(s);
+    other.exec('BEGIN IMMEDIATE');
+    let beats = 0;
+    const beat = setInterval(() => beats++, 5);
+    // Released by a timer: a wait that stopped the event loop would never see the lock free.
+    setTimeout(() => other.exec('COMMIT'), 200);
+    await s.transaction((tx) => tx.insert('tasks', 't1', { status: 'x' }));
+    clearInterval(beat);
+    expect(beats).toBeGreaterThan(5);
+    other.close();
+    await s.close();
+  });
+
+  it('fails with a retryable Timeout when the lock stays taken, queued transactions together, and recovers', async () => {
+    const path = join(await mkdtemp(join(tmpdir(), 'agentropy-lock-')), 'db');
+    const s = new SqliteStore({ path, lockTimeoutMs: 100 });
+    const other = new DatabaseSync(path);
+    other.exec('BEGIN IMMEDIATE');
+    const insert = (id: string) =>
+      s.transaction((tx) => tx.insert('tasks', id, { status: 'x' }));
+    const t0 = performance.now();
+    const results = await Promise.allSettled(
+      Array.from({ length: 50 }, (_, i) => insert(`t${i}`)),
+    );
+    // One full wait after the other would take 5 s.
+    expect(performance.now() - t0).toBeLessThan(2_500);
+    for (const r of results)
+      expect(r).toMatchObject({
+        status: 'rejected',
+        reason: { name: 'AgentropyError', code: 'Timeout', retryable: true },
+      });
+    other.exec('COMMIT');
+    await insert('after');
+    const ids = (await s.transaction((tx) => tx.find('tasks', {}))).map(
+      (d) => d.id,
+    );
+    expect(ids).toEqual(['after']);
+    other.close();
+    await s.close();
+  });
+
+  it('opens a new file that another process is creating at the same time', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agentropy-lock-'));
+    const path = join(dir, 'db');
+    // A thread of its own, because opening is synchronous: it keeps the file for a moment, then lets go.
+    const holder = new Worker(
+      `const { DatabaseSync } = require('node:sqlite');
+       const { parentPort, workerData } = require('node:worker_threads');
+       const db = new DatabaseSync(workerData);
+       db.exec('BEGIN EXCLUSIVE');
+       parentPort.postMessage('held');
+       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+       db.exec('COMMIT');
+       db.close();`,
+      { eval: true, workerData: path },
+    );
+    const exited = once(holder, 'exit');
+    await once(holder, 'message');
+    expect(() => new SqliteStore({ path, lockTimeoutMs: 0 })).toThrowError(
+      expect.objectContaining({ code: 'Timeout', retryable: true }),
+    );
+    const s = new SqliteStore({ path });
+    await s.transaction((tx) => tx.insert('tasks', 't1', { status: 'x' }));
+    await s.close();
+    await exited;
+  });
+
+  it('refuses a lockTimeoutMs that is not a non-negative integer', () => {
+    for (const lockTimeoutMs of [-1, 1.5, Number.NaN, Infinity])
+      expect(
+        () => new SqliteStore({ path: ':memory:', lockTimeoutMs }),
+      ).toThrowError(expect.objectContaining({ code: 'InvalidConfiguration' }));
+  });
+});
+
+describe('SqliteStore errors (FIX-089)', () => {
+  it('never surfaces raw database errors: SQL names stay inside, the result code is kept', async () => {
+    const s = await fileStore();
+    const other = new DatabaseSync(paths.get(s)!);
+    other.exec('DROP TABLE "c_tasks"');
+    other.close();
+    const err = await s
+      .transaction((tx) => tx.get('tasks', 't1'))
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      name: 'AgentropyError',
+      code: 'Internal',
+      details: { sqliteCode: 1 },
+    });
+    expect(JSON.stringify(err)).not.toContain('c_tasks');
+    await s.close();
+  });
+
+  it('reports a file that cannot be opened as ProviderUnavailable, with the reason', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agentropy-missing-'));
+    expect(
+      () => new SqliteStore({ path: join(dir, 'no-such-folder', 'db') }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'ProviderUnavailable',
+        message: 'Database unavailable: unable to open database file',
+      }),
+    );
+  });
+
+  it('reports a full disk, not the ROLLBACK that SQLite has already done, and works again once there is room', async () => {
+    const s = await fileStore();
+    // The page limit belongs to the store's own connection; reaching it is how SQLite sees a full disk.
+    const { db } = s as unknown as { db: DatabaseSync };
+    const limit = (n: number) => db.exec(`PRAGMA max_page_count = ${n}`);
+    const pages = (
+      db.prepare('PRAGMA page_count').get() as { page_count: number }
+    ).page_count;
+    const fill = () =>
+      s.transaction(async (tx) => {
+        for (let i = 0; i < 50; i++)
+          await tx.insert('tasks', `t${i}`, { status: 'x'.repeat(2_000) });
+      });
+    limit(pages + 2);
+    await expect(fill()).rejects.toMatchObject({
+      code: 'ProviderUnavailable',
+      retryable: true,
+      message: 'Database unavailable: database or disk is full',
+    });
+    limit(pages + 1_000);
+    await fill();
+    expect(await s.transaction((tx) => tx.find('tasks', {}))).toHaveLength(50);
     await s.close();
   });
 });

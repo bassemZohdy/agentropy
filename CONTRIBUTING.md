@@ -1,6 +1,6 @@
 # Contributing to Agentropy
 
-Agentropy is an early **architecture/documentation project**. The framework is not yet implemented and public APIs are not stable. Please coordinate significant changes through a design issue before adding runtime code.
+Agentropy is **pre-1.0**: the runtime, its stores and its providers are implemented and released as 0.x, and the public API can still change between minor versions. Please coordinate significant changes through a design issue before adding runtime code.
 
 ## License and DCO
 
@@ -24,7 +24,7 @@ DCO text and explanation: https://developercertificate.org/
 
 ## Test and formatting policy
 
-The M0-08 workspace now has `pnpm build`, `pnpm lint`, `pnpm test`, and `pnpm format:check` scripts under [ADR-0016](docs/adr/0016-implementation-language.md). Run them on the supported Node.js LTS with pnpm installed; [CI](.github/workflows/ci.yml) validates the scaffold. Existing tests are **smoke checks only**—they do not prove Agentropy's domain contracts or resilience. CI also runs `pnpm exec vitest run --coverage`, which fails when statement, branch, function or line coverage of `packages/*/src` drops under the thresholds in `vitest.config.ts` (TASK-047; they sit about 1.5 points under the measured baseline, so raise them when it rises). Pull requests must also satisfy the [DCO workflow](.github/workflows/dco.yml). The future todo-skills backlog lint becomes mandatory only after the legacy roadmap has been migrated and the skill is installed.
+Run `pnpm check` before opening a pull request, on Node.js 24 or newer with the pnpm version that `package.json` pins ([ADR-0016](docs/adr/0016-implementation-language.md)). It runs lint, typecheck, the tests, the format check, and the checks of the generated files (API index, Claude directory edition). The tests run offline and cover the contracts, their failure semantics and recovery, including worker processes that crash or compete; what they do not cover is stated in the [compatibility matrix](docs/compatibility.md). [CI](.github/workflows/ci.yml) runs the same checks, repeats the tests on the oldest and newest supported Node.js, and adds the suites that need a server: PostgreSQL, Conductor, the host image and a Kubernetes cluster. CI also runs `pnpm exec vitest run --coverage`, which fails when statement, branch, function or line coverage of `packages/*/src` drops under the thresholds in `vitest.config.ts` (TASK-047; they sit about 1.5 points under the measured baseline, so raise them when it rises). Pull requests must also satisfy the backlog lint (`.todo/todo-lint.sh`) and the [DCO workflow](.github/workflows/dco.yml).
 
 ## Backlog workflow
 
@@ -32,4 +32,4 @@ The M0-08 workspace now has `pnpm build`, `pnpm lint`, `pnpm test`, and `pnpm fo
 
 ## Review and releases
 
-Maintainers review functionality, security, DCO, licensing and compatibility. Publishing is not decided yet ([release packaging](docs/release.md#owner-decisions)); no release is implied by the architecture decisions. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in public issues.
+Maintainers review functionality, security, DCO, licensing and compatibility. A maintainer releases by pushing a version tag, and the [release workflow](docs/release.md#release-workflow-task-0431) publishes the packages and the host image. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in public issues.

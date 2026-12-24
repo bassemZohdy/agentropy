@@ -208,6 +208,21 @@ describe.each(stores)('benchmarks on %s (M3-06)', (storeName, make) => {
   }, 120_000);
 });
 
+/** The store, and how often it ran a transaction: every run of the callback counts, so a conflict retry does too. */
+function counted(inner: Store) {
+  const transactions = { runs: 0 };
+  const store: Store = {
+    durability: inner.durability,
+    close: () => inner.close(),
+    transaction: (fn) =>
+      inner.transaction((tx) => {
+        transactions.runs++;
+        return fn(tx);
+      }),
+  };
+  return { store, transactions };
+}
+
 const scaling: [string, () => Store][] = [
   ['sqlite', () => sqliteTempStore()],
   ...(PG_URL ? [['postgres-server', pgServer] as [string, () => Store]] : []),
@@ -219,9 +234,9 @@ describe.each(scaling)(
     it('completes the same batch with 1, 2 and 4 in-process workers', async () => {
       const N = 120;
       const out: Record<string, number> = {};
-      // Best of two runs per worker count: one stall on a shared CI runner must not decide the comparison.
+      // Best of two runs per worker count, so one stall on a shared CI runner does not distort the printed speeds.
       for (const n of [1, 2, 4, 1, 2, 4]) {
-        const store = make();
+        const { store, transactions } = counted(make());
         const clock = new FakeClock('2026-11-06T00:00:00.000Z');
         const ws = workers(store, n, clock, {
           handle: async (inv) => {
@@ -231,6 +246,7 @@ describe.each(scaling)(
         });
         const inst = await instance(ws[0]!);
         for (let i = 0; i < N; i++) await delegate(ws[0]!, inst, `m${i}`);
+        transactions.runs = 0;
         const t0 = performance.now();
         for (let round = 0; round < 200; round++) {
           await Promise.all(ws.map((w) => w.runtime.tick()));
@@ -244,11 +260,16 @@ describe.each(scaling)(
           ).length;
           if (!open) break;
         }
-        const key = `workers${n}PerSec`;
-        out[key] = Math.max(
-          out[key] ?? 0,
-          round(N / ((performance.now() - t0) / 1000)),
-        );
+        const keep = (key: string, value: number) =>
+          (out[key] = Math.max(out[key] ?? 0, round(value)));
+        keep(`workers${n}PerSec`, N / ((performance.now() - t0) / 1000));
+        keep(`workers${n}TxPerTask`, transactions.runs / N);
+        const states = (
+          await store.transaction((tx) =>
+            tx.find<{ state: string }>('executions', {}),
+          )
+        ).map((e) => e.value.state);
+        expect(states).toEqual(Array(N).fill('succeeded')); // each task ran once
         await store.close();
       }
       bench('multi-worker', {
@@ -257,7 +278,15 @@ describe.each(scaling)(
         handlerIoMs: 5,
         ...out,
       });
-      expect(out.workers2PerSec!).toBeGreaterThan(out.workers1PerSec! * 0.4);
+      // How the speeds compare is not checked: a disk that stalls during one run decides it. What workers sharing a
+      // store must not do is redo each other's work, and that shows in the transactions per task whatever the disk
+      // does: 9.7, 9.7 and 10.9 with 1, 2 and 4 workers on SQLite; about 11, 11 and 14 on a PostgreSQL server.
+      for (const n of [1, 2, 4]) {
+        expect(out[`workers${n}PerSec`]).toBeGreaterThan(5);
+        expect(out[`workers${n}TxPerTask`]).toBeLessThan(
+          out['workers1TxPerTask']! * 2,
+        );
+      }
     }, 240_000);
   },
 );
