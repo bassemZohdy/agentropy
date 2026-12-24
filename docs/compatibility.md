@@ -44,7 +44,7 @@
 
 | Contract | Revision |
 |---|---|
-| [Agent v1](contracts/agent-v1.md) | 16 |
+| [Agent v1](contracts/agent-v1.md) | 17 |
 | [Capability v1](contracts/capability-v1.md) | 16 |
 | [Communication v1](contracts/communication-v1.md) | 19 |
 | [Security v1](contracts/security-v1.md) | 12 |

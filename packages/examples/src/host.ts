@@ -10,8 +10,9 @@
  *                         (HOSTNAME) becomes the worker and outbox-relay ID
  * - AGENTROPY_PG_CONNECT_TIMEOUT_MS, AGENTROPY_PG_STATEMENT_TIMEOUT_MS, AGENTROPY_PG_LOCK_TIMEOUT_MS
  *                         how long the pool waits for a connection (default 10000), and the per-transaction
- *                         `statement_timeout` (30000) and `lock_timeout` (10000); positive integers in ms. A dropped idle
- *                         connection is logged as one JSON line (`event: pg.pool.error`), not fatal
+ *                         `statement_timeout` (30000) and `lock_timeout` (10000); positive integers in ms. A dropped
+ *                         connection is not fatal: an idle one is logged as one JSON line (`event: pg.pool.error`), one
+ *                         in use fails its transaction, and the runtime keeps its work until the database is back
  * - AGENTROPY_COMPACT_EVERY_MS  run `compact` (Operations, retention and compaction) every this many ms; off when unset.
  *                         AGENTROPY_COMPACT_RETAIN_MS is how long finished work is kept first (default 7 days)
  * - AGENTROPY_DRAIN_MS    longest SIGTERM waits for running executions (default 20000, under the manifests' 60 s grace period);

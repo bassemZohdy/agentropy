@@ -19,19 +19,19 @@ References in the repository: `docs/operations.md`, `docs/runtime-contract.md`, 
 | Answer | Meaning | Look at |
 |---|---|---|
 | 200 `ready` | Store answers a transaction and the scheduler is healthy | If tasks still stall, see "A task does not progress" |
-| 503 `store-unavailable` | The store failed a probe transaction | Database reachability, credentials, disk. PostgreSQL timeouts show as `Timeout` |
+| 503 `store-unavailable` | The store failed a probe transaction. Workers keep their running work and finished results until it answers | Database reachability, credentials, disk. PostgreSQL timeouts show as `Timeout` |
 | 503 `scheduler-stalled` | Three failed ticks in a row, or no good tick for 30 s | stderr (each failed tick is logged), the counter `agentropy.scheduler.errors`. The loop keeps running and recovers once the store does |
 | 503 `shutting-down` | SIGTERM received | Normal during a rollout |
 | 200 with `outboxStuck` | A failing consumer is holding back outbox rows | `OutboxRelay.stuck()` lists the rows. `agentropy.outbox.failures` counts failed deliveries. `AGENTROPY_OUTBOX_POISON_AFTER` gives up on a row after N failures and counts it in `agentropy.outbox.poisoned`, at the price of event order |
 
-`/healthz` only says the process is alive. Do not restart a pod for `scheduler-stalled` before checking the store, because a restart does not fix a store outage.
+`/healthz` only says the process is alive. Do not restart a pod for `scheduler-stalled` before checking the store. A restart does not fix a store outage, and it throws away the finished results the worker is keeping for the store.
 
 ## A task does not progress
 
 1. `getTask` shows the status. `waiting` means a wake-up condition has not fired. Check the timer, the event subscription, the child task or the pending human action.
 2. A `waiting` task past its deadline fails with `Timeout`. `budget.maxActivations` exhaustion fails with `BudgetExceeded`.
 3. A task behind the dispatch gate is waiting for a re-authorization (`agentropy.dispatch.gated`, `agentropy.gate.reason`).
-4. After a worker crash, work resumes within `leaseMs` (default 60 s) plus one scheduler interval. Measured recovery is about a second after lease expiry. Lower `leaseMs` for faster detection.
+4. After a worker crash, work resumes within `leaseMs` (default 60 s) plus one scheduler interval. Measured recovery is about a second after lease expiry. Lower `leaseMs` for faster detection. After a store outage the other workers wait one more `leaseMs` before they take over an expired lease, because its owner could not renew it either.
 5. A handler that ignores its abort signal is fenced by `limits.maxActivationMs` (10 min) and the task fails with `Timeout`.
 6. Retries: unclassified errors and `Internal` are retried with bounded backoff. Conflicts beyond the retry bound fail with `StaleRevision` and never leave a partial write.
 

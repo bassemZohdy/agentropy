@@ -14,6 +14,8 @@ Provide per-application context objects so registries, stores, provider clients 
 
 Maintain durable records for tasks, execution state, wake-up conditions, outbox messages and leases when durability is required. A scheduler or event source can be replaceable, but a task must survive worker restarts and duplicate triggers. Use version-based fencing for active executions, bounded retries/backoff and dead-letter or operator-visible failure handling. Side effects require idempotency keys or reconciliation; exactly-once delivery is not guaranteed simply by adopting a workflow engine.
 
+When the store cannot answer (a database restart, a failover, a network that is cut), leave the workers running. They keep the executions in their pool and the results that are already finished, and go on when the store is back; restarting them meanwhile throws that work away and uses up an attempt of each task. `/readyz` answers 503 as long as it lasts, and each worker logs its failed ticks. A worker that crashed during the outage is recovered up to one `leaseMs` later than otherwise ([runtime contract](runtime-contract.md), while the store cannot answer).
+
 Cancel and instance suspend/resume must have consistent documented semantics across providers; task pause/resume is unsupported in v1 and returns `UnsupportedOperation`. Deployment change or definition version migration is controlled; never resume a checkpoint on an incompatible runtime silently.
 
 ## Version-aware deployments

@@ -1,4 +1,4 @@
-# Agentropy Agent Contract v1.0 — revision 16
+# Agentropy Agent Contract v1.0 — revision 17
 
 **Status:** Accepted for M1 implementation (2026-11-05); not API-stable. Implemented types live in `packages/core`; behavior is claimed only where an executable test exists.
 **Scope:** Core logical Agent, AgentDefinition, AgentInstance, DelegatedTask and Execution. Transport/runtime are independent.
@@ -23,6 +23,7 @@
 | 14 | 2026-11-14 | FIX-063 (review N-15): acceptance guards that were checked before the accepting transaction are checked in it: the fan-out of a parent is counted where the child is inserted, so concurrent delegations cannot exceed `maxFanOut`; a delegation by `target.definition` stores the instance it creates in the transaction that accepts the task, after policy, schema, capability and limit checks, so a refused delegation leaves no instance behind (a retry still gets the same instance and task); `getTaskByIdempotencyKey` without a trusted principal is `Unauthenticated` |
 | 15 | 2026-11-14 | FEAT-070 (review N-22): **what happens to the children of a parent that ends.** When a task reaches `cancelled` or `failed` (by any edge: cancel, deadline, non-retryable failure, exhausted attempts), its open child tasks (`parentTaskId`) follow it, in the transaction of the parent's transition: a child that is `created`, `assigned` or `waiting` is cancelled at once (T10, outcome `Cancelled`, message `parent task cancelled` or `parent task failed`), and its own children follow; a `running` child gets a cancel request (`cancelRequestedAt`, `taskCancelRequested`), which the worker running it sees through the store at its next heartbeat or tick, so the handler's `AbortSignal` fires and a result that arrives after the grace period is fenced like any cancelled task's; an open remote projection (a child delegated to a peer) is marked, and the next sync asks the peer to cancel it, backing off until the peer has answered. A parent that **completes** leaves its open children running: they are not waited for, and they keep their own lifecycle. Tasks of other parents are never touched. The parent's own cancel is the audited act; propagation is the runtime carrying it out, like a deadline, and writes no audit intent of its own |
 | 16 | 2026-11-20 | FIX-081: **no child under a parent that has ended.** `delegate` with a `parentTaskId` whose task is terminal (`completed`, `failed` or `cancelled`) is refused with `InvalidState` (`details.kind: "parent"`) and stores nothing; the parent is read again in the transaction that inserts the child, so a parent that ends between the acceptance checks and that transaction, or a handler that ignored its `AbortSignal`, was fenced after the cancel grace period and delegates anyway, cannot leave a child that revision 15 would never cancel. Idempotency replay still comes first: a retry of a child accepted before the parent ended gets its original handle. A delegation to a remote target is never refused for this reason: the parent is checked only in the transaction that stores the projection, after the peer has accepted the task, and when the parent is terminal by then (any terminal status, `completed` included, whether it ended before or during the peer call) the projection is stored already marked for cancellation and the next sync cancels the task at the peer ([Communication v1](communication-v1.md) revision 18) |
+| 17 | 2026-12-24 | FIX-095: **a retry knows why the task woke.** `AgentInvocation.wakeReason` is there on every attempt of an activation that a wake-up started (`activation` above 1), not only on the first. A retried attempt used to get the checkpoint without the event, timer, human answer or children's outcomes that had woken the task; the event had been consumed, so its payload was out of the handler's reach. `trigger` stays `retry` for such an attempt; `activation` and `wakeReason` say what it belongs to |
 
 ## Decisions
 
@@ -126,7 +127,7 @@ export interface AgentInvocation<I = unknown> {
   input: I;                         // original task input
   trigger: "delegation" | "resume" | "retry";
   checkpoint?: unknown;             // last committed checkpoint, absent on first activation
-  wakeReason?: WakeReason;          // which condition fired, on resume
+  wakeReason?: WakeReason;          // which condition fired; on every attempt of the activation it started (rev 17)
 }
 
 export interface AgentContext {

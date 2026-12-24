@@ -109,6 +109,7 @@ export interface HarnessOptions {
     keepExecutions?: number;
     maxActivationMs?: number;
     onError?: (error: AgentropyError) => void;
+    workerId?: string;
   };
   /** Fault hook passed to the outbox relay. */
   faults?: FaultHook;

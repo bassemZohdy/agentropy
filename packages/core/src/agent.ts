@@ -140,6 +140,7 @@ export interface AgentInvocation<I = unknown> {
   input: I;
   trigger: 'delegation' | 'resume' | 'retry';
   checkpoint?: unknown;
+  /** What woke the task: on every attempt of the activation it started, also when `trigger` is `retry` (FIX-095). */
   wakeReason?: WakeReason;
 }
 
