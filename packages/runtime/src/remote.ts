@@ -29,7 +29,9 @@ import {
   type TaskSnapshot,
   type TrustedPrincipal,
 } from '@agentropy/core';
+import { assertSameRequest, type Entry } from './effects.js';
 import { DEFAULT_LIMITS } from './limits.js';
+import { outside } from './outage.js';
 import { hashKey, type TaskService } from './task-service.js';
 import { pokeWakeups } from './wake-index.js';
 
@@ -148,7 +150,9 @@ export class RemoteDelegationService {
         reject(timedOut);
       }, this.o.timeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS);
     });
-    const running = call({ ...ctx, signal: abort.signal });
+    const running = outside('communication', () =>
+      call({ ...ctx, signal: abort.signal }),
+    );
     running.catch(() => undefined); // a call given up on may still fail later: nobody is waiting for it
     try {
       return await Promise.race([running, limit]);
@@ -174,9 +178,15 @@ export class RemoteDelegationService {
     return this.o.tasks.o.now();
   }
 
+  /**
+   * For an agent, `entry` puts its step on record together with the projection. That waits for the store (FIX-103),
+   * because to ask the peer again can make a second task there. Any other caller hears of the outage, and repeats the
+   * request when it wants to.
+   */
   async delegate(
     request: DelegationRequest,
     caller: TrustedPrincipal,
+    entry?: Entry<TaskHandle>,
   ): Promise<TaskHandle> {
     if (!caller?.id || !caller.tenantId)
       throw new AgentropyError('Unauthenticated', 'No trusted principal');
@@ -202,7 +212,10 @@ export class RemoteDelegationService {
     const existing = await this.store.transaction((tx) =>
       tx.get<RemoteTaskRecord>('remoteTasks', docId),
     );
-    if (existing) return this.replay(existing.value, fingerprint);
+    if (existing) {
+      assertSameRequest(existing.value, fingerprint);
+      return this.handle(existing.value);
+    }
 
     await enforcePolicy(this.o.tasks.o.pdp, {
       principal: caller,
@@ -245,7 +258,7 @@ export class RemoteDelegationService {
       ),
     );
     const now = this.now();
-    const record: RemoteTaskRecord = {
+    const accepted: RemoteTaskRecord = {
       taskId: ref.localTaskId,
       tenantId: caller.tenantId,
       callerId: caller.id,
@@ -266,50 +279,47 @@ export class RemoteDelegationService {
       observedAt: now,
       createdAt: now,
     };
-    const stored = await this.store.transaction(async (tx) => {
-      const raced = await tx.get<RemoteTaskRecord>('remoteTasks', docId);
-      if (raced) return raced.value;
-      // The peer has accepted the task by now, so it cannot be refused: a parent that ended while the peer was being
-      // called (FEAT-070 never saw this child) gets it stored already marked for cancellation, and the next sync
-      // cancels it at the peer (FIX-081).
-      if (request.parentTaskId) {
-        const parent = await tx.get<{ status: TaskSnapshot['status'] }>(
-          'tasks',
-          request.parentTaskId,
-        );
-        if (parent && isTerminal(TASK_MACHINE, parent.value.status)) {
-          record.cancelRequestedAt = now;
-          record.nextSyncAt = now;
+    const write = () =>
+      this.store.transaction(async (tx) => {
+        const raced = await tx.get<RemoteTaskRecord>('remoteTasks', docId);
+        if (raced) return raced.value;
+        // The peer has accepted the task by now, so it cannot be refused: a parent that ended while the peer was being
+        // called (FEAT-070 never saw this child) gets it stored already marked for cancellation, and the next sync
+        // cancels it at the peer (FIX-081).
+        if (request.parentTaskId) {
+          const parent = await tx.get<{ status: TaskSnapshot['status'] }>(
+            'tasks',
+            request.parentTaskId,
+          );
+          if (parent && isTerminal(TASK_MACHINE, parent.value.status)) {
+            accepted.cancelRequestedAt = now;
+            accepted.nextSyncAt = now;
+          }
         }
-      }
-      await tx.insert<RemoteTaskRecord>('remoteTasks', docId, record);
-      await this.o.tasks.audit(tx, caller, {
-        type: 'task.delegate.remote',
-        action: 'delegation:delegate',
-        resource: { type: 'remote-agent', id: remote.endpoint },
-        decision: 'allow',
-        correlationId: request.correlationId,
-        taskId: record.taskId,
-        details: {
-          provider: route.providerId,
-          protocol: route.protocol,
-          ...(request.parentTaskId
-            ? { parentTaskId: request.parentTaskId }
-            : {}),
-        },
+        await tx.insert<RemoteTaskRecord>('remoteTasks', docId, accepted);
+        await this.o.tasks.audit(tx, caller, {
+          type: 'task.delegate.remote',
+          action: 'delegation:delegate',
+          resource: { type: 'remote-agent', id: remote.endpoint },
+          decision: 'allow',
+          correlationId: request.correlationId,
+          taskId: accepted.taskId,
+          details: {
+            provider: route.providerId,
+            protocol: route.protocol,
+            ...(request.parentTaskId
+              ? { parentTaskId: request.parentTaskId }
+              : {}),
+          },
+        });
+        await entry?.add(tx, this.handle(accepted));
+        return accepted;
       });
-      return record;
-    });
-    return this.handle(stored);
-  }
-
-  private replay(r: RemoteTaskRecord, fingerprint: string): TaskHandle {
-    if (r.fingerprint !== fingerprint)
-      throw new AgentropyError(
-        'IdempotencyConflict',
-        'Idempotency key reused with a different request',
-      );
-    return this.handle(r);
+    const { endpoint } = remote;
+    const { remoteTaskId } = ref;
+    return this.handle(
+      await (entry ? entry.record(write, { endpoint, remoteTaskId }) : write()),
+    );
   }
 
   private handle(r: RemoteTaskRecord): TaskHandle {

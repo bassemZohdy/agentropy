@@ -1,18 +1,25 @@
 // FIX-093: started workers on one store that goes away again and again, in simulated time. What store-outage.test.ts
 // checks case by case has to hold in whatever order things happen: answers get lost, commits land after their connection
-// has gone, ticks overlap, handlers hang, tasks are cancelled. Every run follows from its seed.
+// has gone, ticks overlap, handlers hang, tasks are cancelled. The handlers make calls meanwhile, and each has its effect
+// once (FIX-101, FIX-103). Every run follows from its seed.
 import {
   AgentropyError,
   BUILTIN_PROFILES,
   MemoryStore,
   isAgentropyError,
+  type AgentDefinition,
   type Store,
   type StoreTx,
+  type WorkflowEngine,
 } from '@agentropy/core';
 import { FakePolicy } from '@agentropy/testkit';
 import { describe, expect, it, vi } from 'vitest';
 import { createLocalApp } from '../src/app.js';
-import type { StoredExecution, TaskRecord } from '../src/task-service.js';
+import type {
+  OutboxRecord,
+  StoredExecution,
+  TaskRecord,
+} from '../src/task-service.js';
 import { alice } from './harness.js';
 
 const LEASE_MS = 1_000;
@@ -21,8 +28,10 @@ const SEEDS = 8;
 
 interface Scenario {
   workers: number;
-  /** A handler works for up to this long. */
+  /** A handler works for up to this long, */
   workMs: number;
+  /** and its calls may take this long (a lease by default) before it is stopped. An outage does not count. */
+  callsMs?: number;
   outages: number;
   /** An outage lasts up to this long, */
   downMs: number;
@@ -100,7 +109,7 @@ function database() {
   return { store, transaction };
 }
 
-const definition = {
+const definition: AgentDefinition = {
   id: 'job',
   version: '1.0.0',
   displayName: 'job',
@@ -110,6 +119,10 @@ const definition = {
     providerVersion: '1.0.0',
     artifact: { id: 'job', version: '1.0.0' },
   },
+  capabilities: ['workflow', 'notification'].map((id) => ({
+    id,
+    versionRange: '^1.0.0',
+  })),
   inputSchema: true,
   runtimeRequirements: { guarantees: [] },
   policyRef: { id: 'default', version: '1.0.0' },
@@ -117,16 +130,22 @@ const definition = {
     maxAttempts: 30,
     backoff: { initialMs: 10, maxMs: 10, multiplier: 1 },
   },
-} as const;
+};
 
-/** Runs the scenario until every task has ended, at most two simulated minutes. */
+/** Runs the scenario until every task has ended, at most two simulated minutes, and stops the workers. */
 async function simulate(o: Scenario, seed: number) {
   const random = randomFrom(seed);
   const start = Date.parse('2026-12-24T00:00:00.000Z');
   const time = () => Date.now() - start;
   vi.useFakeTimers({
     now: start,
-    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'Date'],
+    toFake: [
+      'setTimeout',
+      'clearTimeout',
+      'setInterval',
+      'Date',
+      'performance',
+    ],
   });
   try {
     const db = database();
@@ -144,7 +163,9 @@ async function simulate(o: Scenario, seed: number) {
       const down = () =>
         outages.some((x) => time() >= x.from && time() < x.back[worker]!);
       const gone = () =>
-        new AgentropyError('ProviderUnavailable', 'Database unavailable');
+        new AgentropyError('ProviderUnavailable', 'Database unavailable', {
+          details: { kind: 'store' },
+        });
       return {
         durability: 'durable-execution', // simulated, too
         close: () => Promise.resolve(),
@@ -167,23 +188,53 @@ async function simulate(o: Scenario, seed: number) {
     };
 
     const starts = new Map<string, number>();
+    /** How often each step was done at an engine that ignores idempotency keys. */
+    const steps = new Map<string, number>();
+    const engine: WorkflowEngine = {
+      id: 'forgetful',
+      start: async (_workflow, _input, { idempotencyKey }) => {
+        const n = (steps.get(idempotencyKey) ?? 0) + 1;
+        steps.set(idempotencyKey, n);
+        await sleep(random() * 100);
+        return { runId: `${idempotencyKey}:${n}`, state: 'running' };
+      },
+      status: () => Promise.reject(new Error('unused')),
+      onFinished: () => undefined,
+    };
     const app = (store: Store) => {
       const a = createLocalApp({
         store,
         pdp: new FakePolicy(),
         profiles: BUILTIN_PROFILES,
+        workflow: engine,
         limits: {
           poolSize: 3,
           leaseMs: LEASE_MS,
           cancelGraceMs: 100,
-          maxActivationMs: o.workMs + LEASE_MS,
+          maxActivationMs: o.workMs + (o.callsMs ?? LEASE_MS),
         },
       });
       a.define(definition, {
-        handle: async (inv) => {
+        handle: async (inv, ctx) => {
           starts.set(inv.executionId, (starts.get(inv.executionId) ?? 0) + 1);
           if (random() < (o.hung ?? 0)) await new Promise<never>(() => {});
           await sleep(random() * o.workMs);
+          const step = `${inv.activation}`;
+          await Promise.all([
+            ctx.progress.report({ message: step }),
+            ctx.capabilities.invoke(
+              'workflow',
+              'start',
+              { workflow: 'w' },
+              { stepKey: step },
+            ),
+            ctx.capabilities.invoke(
+              'notification',
+              'notify',
+              { severity: 'low', title: 't', body: step },
+              { stepKey: step },
+            ),
+          ]);
           if (inv.activation > 2 || random() < 0.5)
             return { kind: 'completed', output: null };
           const at = new Date(Date.now() + random() * 500).toISOString();
@@ -237,26 +288,47 @@ async function simulate(o: Scenario, seed: number) {
       (await all()).tasks.filter((t) => statuses.includes(t.value.status))
         .length;
     const ended = () => count('completed', 'failed', 'cancelled');
+    // A host may call tick() beside the loop, also twice at once. More would pile up while the store is slow, until
+    // hundreds of them wait for it.
+    const beside = workers.map(() => 0);
+    const tick = (w: number) => {
+      if (beside[w]! > 1) return;
+      beside[w]!++;
+      void workers[w]!.runtime.tick()
+        .catch(() => undefined)
+        .finally(() => beside[w]!--);
+    };
     while (time() < 120_000 && (await ended()) < TASKS)
       for (let i = 0; i < 20; i++) {
-        // A host may call tick() beside the loop, also twice at once.
-        for (const w of workers)
-          for (let n = random() < 0.1 ? 2 * random() : 0; n > 0; n--)
-            void w.runtime.tick().catch(() => undefined);
+        for (const w of workers.keys())
+          for (let n = random() < 0.1 ? 2 * random() : 0; n > 0; n--) tick(w);
         await vi.advanceTimersByTimeAsync(5);
       }
 
     const { executions } = await all();
+    const events = (type: string) =>
+      db.store.transaction(
+        async (tx) =>
+          (await tx.find<OutboxRecord>('outbox', {})).filter(
+            (e) => e.value.type === type,
+          ).length,
+      );
     const result = {
       completed: await count('completed'),
       cancelled: await count('cancelled'),
       startedTwice: [...starts.values()].filter((n) => n > 1).length,
       retries: executions.filter((e) => e.value.attempt > 1).length,
+      // Every activation makes three calls; how many of each were made too often (or never)?
+      extraSteps: [...steps.values()].reduce((sum, n) => sum + n - 1, 0),
+      extraNotifications: (await events('notificationCreated')) - steps.size,
+      extraProgress: (await events('agentProgressUpdated')) - steps.size,
     };
-    const stopped = Promise.all(stops.map((stop) => stop({ drainMs: 0 })));
-    await vi.advanceTimersByTimeAsync(5 * LEASE_MS);
-    await stopped;
-    return result;
+    // A worker that stops lets its calls end and then gives up its leases, for which it may have to wait for others.
+    let running = stops.length;
+    for (const stop of stops) void stop({ drainMs: 0 }).then(() => running--);
+    for (let i = 0; i < 60 && running; i++)
+      await vi.advanceTimersByTimeAsync(LEASE_MS);
+    return { ...result, running };
   } finally {
     vi.useRealTimers();
   }
@@ -268,6 +340,10 @@ const undisturbed = {
   cancelled: 0,
   startedTwice: 0,
   retries: 0,
+  extraSteps: 0,
+  extraNotifications: 0,
+  extraProgress: 0,
+  running: 0,
 };
 
 describe('workers on a store that goes away again and again (FIX-093)', () => {
@@ -277,6 +353,9 @@ describe('workers on a store that goes away again and again (FIX-093)', () => {
       const o: Scenario = {
         workers: 1,
         workMs: 1_000,
+        // A late commit holds up whoever writes, as a row lock does, and several can follow each other. That is no
+        // outage, so it counts. Without a limit, 40 seeds took up to 9 s for it.
+        callsMs: 20_000,
         outages: seed % 4,
         downMs: 4_000,
         upMs: 1_000,
@@ -293,9 +372,12 @@ describe('workers on a store that goes away again and again (FIX-093)', () => {
     async (seed) => {
       const o: Scenario = {
         workers: 3,
-        workMs: 5_000,
+        workMs: 2_000,
+        // A waiting call asks again after up to 1 s. If the store has been back meanwhile and has gone again, that time
+        // counts although the call got nothing out of it, now and then more than once in a row.
+        callsMs: 3_000,
         outages: 12,
-        downMs: 2_500,
+        downMs: 5_000,
         upMs: 800,
         jitterMs: 600,
       };
@@ -318,8 +400,15 @@ describe('workers on a store that goes away again and again (FIX-093)', () => {
         hung: 0.15,
         cancelled: 0.3,
       };
-      const { completed, cancelled, startedTwice } = await simulate(o, seed);
-      expect([completed + cancelled, startedTwice]).toEqual([TASKS, 0]);
+      const { completed, cancelled, startedTwice, running } = await simulate(
+        o,
+        seed,
+      );
+      expect([completed + cancelled, startedTwice, running]).toEqual([
+        TASKS,
+        0,
+        0,
+      ]);
     },
   );
 });

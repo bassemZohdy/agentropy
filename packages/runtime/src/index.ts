@@ -10,6 +10,7 @@ export * from './runtime.js';
 export * from './task-service.js';
 export * from './wakeups.js';
 export * from './outbox.js';
+export { journaled, type EffectRecord } from './effects.js';
 export * from './inbox.js';
 export * from './human-actions.js';
 export * from './audit.js';

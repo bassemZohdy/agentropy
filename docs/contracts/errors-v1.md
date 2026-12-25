@@ -1,4 +1,4 @@
-# Agentropy Error Contract v1 — revision 2
+# Agentropy Error Contract v1 — revision 3
 
 **Status:** Accepted for M1 implementation (2026-11-05; revision 1 was Proposed on 2026-11-04, ADR-0025 codes accepted on 2026-11-04). The catalog is implemented as data in `packages/core/src/errors.ts` and tested for completeness against this table.
 
@@ -6,6 +6,7 @@
 |---|---|---|
 | 1 | 2026-11-04 | Initial catalog; ADR-0025 codes added |
 | 2 | 2026-11-05 | Accepted for M1; contract error mapping for capability, tool, skill, implementation and route resolution; no new codes |
+| 3 | 2026-12-25 | FIX-101, FIX-103: no new codes. `kind: "store"` in the details marks the failures of the runtime's own store. `StaleRevision` with `reason: "fenced"` also answers the calls of a handler whose activation is over, and `IdempotencyConflict` a step key that is used for a different request |
 
  Consolidates the error names previously spread across the [runtime contract](../runtime-contract.md), [Capability v1](capability-v1.md) and [Communication v1](communication-v1.md). Those documents now reference this catalog.
 
@@ -91,6 +92,11 @@ No new codes are needed for the revision-7 Agent contract; cases map onto the ca
 | Remote-authority implementation in M1; skill script execution | `UnsupportedOperation` | `{ feature }` |
 | Re-registration of same `id@version` with different content | `InvalidConfiguration` | `{ reason: "immutable" }` |
 | Skill resource path escaping the skill root | `PermissionDenied` | `{ reason: "path" }` |
+| A failure of the runtime's store (revision 3): out of reach, a time limit, a conflict that did not end, any other database error | `ProviderUnavailable`, `Timeout`, `StaleRevision`, `Internal` | `{ kind: "store", … }`, set by the store's adapter. Only for the first three of these the runtime makes a handler's call again. A closed store has `{ reason: "closed" }` and no `kind` |
+| Call of a handler whose activation is over, or whose execution another worker has recovered (revision 3) | `StaleRevision` | `{ reason: "fenced" }` |
+| Step key used for a different request (revision 3) | `IdempotencyConflict` | — |
+| A tool has done its work, but its output does not match its schema (revision 3) | `SchemaViolation` | `{ reason: "toolOutput", what, errors }` |
+| A step is done outside the store, but the store has refused its record (revision 3) | that of the store's failure | `{ kind: "effect-record", taskId, operation, stepKey }`, for a child at a peer also `endpoint` and `remoteTaskId` |
 
 ## Migration from earlier names
 

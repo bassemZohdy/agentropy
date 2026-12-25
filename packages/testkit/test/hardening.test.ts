@@ -20,11 +20,6 @@ import {
 } from '../../runtime/src/index.js';
 import { code, sqliteTempStore } from '../../runtime/test/harness.js';
 import { FakeAudit, FakeClock, FakePolicy } from '../src/index.js';
-import {
-  DefaultToolExecutor,
-  InMemoryToolRegistry,
-  ToolProviderRegistry,
-} from '../../runtime/src/index.js';
 import * as api from '@opentelemetry/api';
 import {
   TracerProvider,

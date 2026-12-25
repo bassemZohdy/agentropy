@@ -11,6 +11,7 @@ import {
   type AgentDefinition,
   type AgentImplementationProvider,
   type CapabilityProvider,
+  type SkillAccess,
   type Store,
   type TrustedPrincipal,
 } from '@agentropy/core';
@@ -110,6 +111,7 @@ export interface HarnessOptions {
     maxActivationMs?: number;
     onError?: (error: AgentropyError) => void;
     workerId?: string;
+    skills?: () => SkillAccess;
   };
   /** Fault hook passed to the outbox relay. */
   faults?: FaultHook;
@@ -173,11 +175,15 @@ export function harness(o: HarnessOptions = {}) {
     consumers: [projector, stream],
     ...(o.faults ? { faults: o.faults } : {}),
   });
-  const builtin = new BuiltinCapabilityProvider({
+  const operations = {
     ...coreOperationHandlers(tasks, wakeups),
     ...inboxOperationHandlers(tasks, inbox),
     ...humanActionOperationHandlers(human),
-  });
+  };
+  const builtin = new BuiltinCapabilityProvider(
+    operations,
+    Object.keys(operations),
+  );
   const runtime = new AgentRuntime({
     tasks,
     implementations,

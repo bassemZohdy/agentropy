@@ -46,6 +46,7 @@ import {
   type AuditAnchorSink,
   type AuditRetention,
 } from './audit.js';
+import type { EffectRecord, Journal } from './effects.js';
 import {
   HumanActionService,
   humanActionOperationHandlers,
@@ -339,11 +340,16 @@ export interface LocalApp {
     grantRef: string,
     caller: TrustedPrincipal,
   ): Promise<{ signalled: string[]; invalidatedDecisions: number }>;
-  /** Committed effects of a visible task (journal entries), e.g. to plan an authorized compensation. */
+  /**
+   * Committed effects of a visible task (journal entries), e.g. to plan an authorized compensation. Calls of tools with
+   * an effect name their tool (FIX-101); what they returned stays in the journal.
+   */
   listEffects(
     taskId: string,
     caller: TrustedPrincipal,
-  ): Promise<{ operation: string; stepKey?: string; at: string }[]>;
+  ): Promise<
+    { operation: string; stepKey?: string; toolId?: string; at: string }[]
+  >;
   /**
    * Refreshes one open remote projection from its peer now (FEAT-048.2); true when it changed. For trusted host
    * code, such as the A2A push notification receiver after it authenticated a notification; not an AgentService
@@ -516,6 +522,11 @@ export function createLocalApp(o: LocalAppOptions): LocalApp {
       })
     : undefined;
 
+  const journal: Journal = {
+    store,
+    now,
+    report: (err) => runtime.report(err),
+  };
   const toolHandlers: Record<string, OperationHandler> = o.tools
     ? {
         listTools: async (_input, ctx) =>
@@ -529,10 +540,14 @@ export function createLocalApp(o: LocalAppOptions): LocalApp {
             o.tools!.executor,
             o.tools!.registry,
             (await taskOf(ctx.taskId)).snapshot.tools,
+            journal,
           ).call(input as { toolId: string; input: unknown }, {
             tenantId: ctx.tenantId,
             taskId: ctx.taskId,
             executionId: ctx.executionId,
+            ...(ctx.activation !== undefined
+              ? { activation: ctx.activation }
+              : {}),
             principal: {
               id: ctx.principalId,
               type: 'agent',
@@ -614,8 +629,8 @@ export function createLocalApp(o: LocalAppOptions): LocalApp {
     return doc.value;
   }
 
-  const builtin = new BuiltinCapabilityProvider({
-    ...coreOperationHandlers(tasks, wakeups, remote),
+  const operations: Record<string, OperationHandler> = {
+    ...coreOperationHandlers(tasks, wakeups, remote, journal),
     ...inboxOperationHandlers(tasks, inbox),
     ...humanActionOperationHandlers(human),
     ...toolHandlers,
@@ -626,23 +641,26 @@ export function createLocalApp(o: LocalAppOptions): LocalApp {
           ...(o.tools ? { tools: o.tools.registry } : {}),
         })
       : {}),
-    ...(o.workflow
-      ? workflowOperationHandlers(o.workflow, { store, now })
-      : {}),
+    ...(o.workflow ? workflowOperationHandlers(o.workflow, journal) : {}),
     ...(o.memory ? memoryOperationHandlers({ store, now, ...o.memory }) : {}),
-    ...o.operations,
-  });
+  };
+  const builtin = new BuiltinCapabilityProvider(
+    { ...operations, ...o.operations },
+    // What the host's own operations do, and whether that can be done twice, only the host knows.
+    Object.keys(operations).filter((op) => !o.operations?.[op]),
+  );
   const skillLoader =
     o.skills &&
     (o.skills.loader ?? new FileSystemSkillLoader(o.skills.registry));
   const runtime = new AgentRuntime({
     ...(o.skills && skillLoader
       ? {
-          skills: (task: TaskRecord) =>
+          skills: (task: TaskRecord, signal: AbortSignal) =>
             new PinnedSkillAccess(
               skillLoader,
               o.skills!.registry,
               task.snapshot.skills,
+              signal,
             ),
         }
       : {}),
@@ -872,15 +890,16 @@ export function createLocalApp(o: LocalAppOptions): LocalApp {
     async listEffects(taskId, caller) {
       await tasks.visible(taskId, caller);
       const rows = await store.transaction((tx) =>
-        tx.find<{ operation: string; stepKey?: string; at: string }>(
-          'effects',
-          { where: { taskId }, orderBy: 'seq' },
-        ),
+        tx.find<EffectRecord>('effects', {
+          where: { taskId },
+          orderBy: 'seq',
+        }),
       );
-      return rows.map((r) => ({
-        operation: r.value.operation,
-        ...(r.value.stepKey ? { stepKey: r.value.stepKey } : {}),
-        at: r.value.at,
+      return rows.map(({ value: { operation, stepKey, toolId, at } }) => ({
+        operation,
+        ...(stepKey ? { stepKey } : {}),
+        ...(toolId ? { toolId } : {}),
+        at,
       }));
     },
     refreshRemote: (taskId) => remoteOrFail().refresh(taskId),

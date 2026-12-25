@@ -264,12 +264,16 @@ async function resolveSkill(
   return { id: record.id, version: record.version, digest: record.digest };
 }
 
-/** Optional selections tolerate typed resolution failures (recorded), never a PDP outage or an internal bug. */
+/**
+ * Optional selections tolerate typed resolution failures (recorded), never a PDP outage or an internal bug, and not a
+ * failure of the store either, which says nothing about the selection: the task would lack it for good (FIX-107).
+ */
 function omittable(err: unknown): err is AgentropyError {
   return (
     isAgentropyError(err) &&
     err.code !== 'PolicyDecisionUnavailable' &&
-    err.code !== 'Internal'
+    err.code !== 'Internal' &&
+    err.details?.['kind'] !== 'store'
   );
 }
 

@@ -205,9 +205,12 @@ describe('PostgresStore', () => {
     });
     await capped.migrate();
     failCommits = 100;
-    expect(
-      await code(capped.transaction((tx) => tx.insert('sessions', 's2', {}))),
-    ).toBe('StaleRevision');
+    await expect(
+      capped.transaction((tx) => tx.insert('sessions', 's2', {})),
+    ).rejects.toMatchObject({
+      code: 'StaleRevision',
+      details: { kind: 'store', reason: 'serialization' },
+    });
     // FEAT-032.1: one retried conflict, then the exhausted one.
     expect(counted).toEqual(
       ['retried', 'exhausted'].map((outcome) => [
@@ -247,7 +250,7 @@ describe('PostgresStore', () => {
     expect(err).toMatchObject({
       code: 'Internal',
       message: 'Database error (42703)',
-      details: { sqlstate: '42703' },
+      details: { kind: 'store', sqlstate: '42703' },
     });
     expect(JSON.stringify(err)).not.toContain('secret_column');
     expect(
@@ -394,24 +397,64 @@ describe('PostgresStore', () => {
   it('schema evolution backfills numeric, boolean and string index fields on the server', async () => {
     const db = new PGlite();
     const s = new PostgresStore({ client: db });
+    const nul = '\u0000';
+    const cut = '😀'.slice(0, 1); // what is left of a text that was cut to a length
+    const odd = [
+      `a${nul}b`,
+      nul + nul,
+      `\\${nul}`,
+      `\\\\${nul}"${nul}`,
+      '\\u0000',
+      `"\\\\u0000"${nul}\\u0000`,
+      `a${cut}`,
+      `${cut}😀\\${cut}`,
+      '😀'.slice(1) + cut,
+      '\\ud83d',
+      ...Array.from({ length: 200 }, () => cut),
+    ];
+    const find = async (
+      store: Store,
+      where: Record<string, string | number | null>,
+    ) =>
+      (await store.transaction((tx) => tx.find('outbox', { where }))).map(
+        (d) => d.id,
+      );
     await s.transaction(async (tx) => {
       await tx.insert('outbox', 'n0', { published: 0, aggregateId: 'a' });
       await tx.insert('outbox', 'n1', { published: 1, aggregateId: 'b' });
       await tx.insert('outbox', 'bool', { published: true, aggregateId: 'c' });
       await tx.insert('outbox', 'none', {});
+      // PostgreSQL reads no JSON with an escaped NUL or half of an emoji (FIX-109), as opposed to text that looks like one.
+      for (const [i, data] of odd.entries())
+        await tx.insert('outbox', `odd${String(i).padStart(3, '0')}`, {
+          data,
+          published: 2,
+          aggregateId: `of ${i}`,
+        });
+      await tx.insert('outbox', 'cut', { published: cut });
+      await tx.insert('outbox', 'nul', { published: 'x' });
     });
+    expect(await find(s, { published: cut })).toEqual(['cut']);
     await db.query(
       'ALTER TABLE agentropy."c_outbox" DROP COLUMN "n_published", DROP COLUMN "s_published", DROP COLUMN "n_aggregateId", DROP COLUMN "s_aggregateId"',
     );
+    // The field was not an index field when this was written, so it could hold anything.
+    await db.query(
+      `UPDATE agentropy."c_outbox" SET value = $1 WHERE id = 'nul'`,
+      [JSON.stringify({ published: `x${nul}y` })],
+    );
     const up = new PostgresStore({ client: db });
-    const ids = async (where: Record<string, string | number | null>) =>
-      (await up.transaction((tx) => tx.find('outbox', { where }))).map(
-        (d) => d.id,
-      );
+    const ids = (where: Parameters<typeof find>[1]) => find(up, where);
     expect(await ids({ published: 1 })).toEqual(['n1', 'bool']);
     expect(await ids({ published: 0 })).toEqual(['n0']);
     expect(await ids({ aggregateId: 'b' })).toEqual(['n1']);
     expect(await ids({ published: null })).toEqual(['none']);
+    const odds = odd.map((_, i) => `odd${String(i).padStart(3, '0')}`);
+    expect(await ids({ published: 2 })).toEqual(odds);
+    for (const [i, id] of odds.entries())
+      expect(await ids({ aggregateId: `of ${i}` })).toEqual([id]);
+    expect(await ids({ published: cut })).toEqual(['cut']);
+    expect(await ids({ published: 'xy' })).toEqual(['nul']);
     await db.close();
   });
 });

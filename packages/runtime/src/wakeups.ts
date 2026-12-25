@@ -15,6 +15,7 @@ import {
   type DelegateInput,
   type StoreTx,
   type StoredDocument,
+  type TaskHandle,
   type TaskSnapshot,
   type TrustedPrincipal,
   type WakeReason,
@@ -23,6 +24,7 @@ import {
   toAgentropyError,
 } from '@agentropy/core';
 import { compactStore, type CompactionResult } from './compaction.js';
+import { doStep, fingerprintOf, type Entry, type Journal } from './effects.js';
 import type { StoredHumanAction } from './human-actions.js';
 import { DEFAULT_LIMITS, assertMaxBytes } from './limits.js';
 import type { InstanceDirectory } from './registry.js';
@@ -553,8 +555,18 @@ export class BuiltinCapabilityProvider implements CapabilityProvider {
     ...(c.id === 'durability' ? { level: 'durable-execution' } : {}),
   }));
   private readonly handlers = new Map<string, OperationHandler>();
+  private readonly repeated: ReadonlySet<string>;
 
-  constructor(handlers: Partial<Record<string, OperationHandler>>) {
+  /**
+   * `repeatable` names the operations that the runtime makes again while the store is away (see
+   * `CapabilityProvider.repeatable`): all that the runtime's own handler factories return, and no other unless its
+   * handler has been written for it.
+   */
+  constructor(
+    handlers: Partial<Record<string, OperationHandler>>,
+    repeatable: Iterable<string> = [],
+  ) {
+    this.repeated = new Set(repeatable);
     const owners = new Map<string, string>();
     for (const c of CAPABILITY_CATALOG)
       for (const op of c.operations) {
@@ -567,6 +579,10 @@ export class BuiltinCapabilityProvider implements CapabilityProvider {
       }
     for (const [op, h] of Object.entries(handlers))
       if (h) this.handlers.set(op, h);
+  }
+
+  repeatable(operation: string): boolean {
+    return this.repeated.has(operation);
   }
 
   async invoke<I, O>(
@@ -590,6 +606,7 @@ export function coreOperationHandlers(
   tasks: TaskService,
   wakeups: WakeupService,
   remote?: RemoteDelegationService,
+  journal: Journal = tasks.o,
 ): Record<string, OperationHandler> {
   const agentPrincipal = async (
     ctx: CapabilityInvocationContext,
@@ -624,69 +641,98 @@ export function coreOperationHandlers(
     try {
       const r = await remote.get(taskId, await agentPrincipal(ctx));
       return r.parentTaskId === ctx.taskId ? r : undefined;
-    } catch {
+    } catch (err) {
+      if ((err as { code?: string }).code !== 'NotFound') throw err;
       return undefined;
     }
+  };
+  const childSnapshot = async (
+    taskId: string,
+    ctx: CapabilityInvocationContext,
+  ): Promise<TaskSnapshot> => {
+    const r = remote ? await remoteChild(taskId, ctx) : undefined;
+    if (r) return remote!.snapshot(r);
+    const doc = await ownChild(taskId, ctx);
+    return toSnapshot(doc.value, doc.revision);
   };
   return {
     delegate: async (input, ctx) => {
       const d = input as DelegateInput;
-      const parent = await tasks.o.store.transaction((tx) =>
-        tx.get<TaskRecord>('tasks', ctx.taskId),
-      );
-      if (d.target?.remote) {
+      const { idempotencyKey } = ctx;
+      if (!idempotencyKey)
+        throw new AgentropyError(
+          'SchemaViolation',
+          'delegate requires a stepKey',
+          { details: { reason: 'missingStepKey' } },
+        );
+      const make = async (entry: Entry<TaskHandle>): Promise<TaskHandle> => {
+        const parent = await tasks.o.store.transaction((tx) =>
+          tx.get<TaskRecord>('tasks', ctx.taskId),
+        );
+        const request = {
+          target: d.target,
+          input: d.input,
+          idempotencyKey,
+          correlationId: parent?.value.correlationId ?? ctx.taskId,
+          parentTaskId: ctx.taskId,
+          ...(d.deadline ? { deadline: d.deadline } : {}),
+        };
+        const principal = await agentPrincipal(ctx);
+        if (!d.target.remote)
+          return tasks.delegate(
+            { ...request, ...(d.budget ? { budget: d.budget } : {}) },
+            principal,
+            {
+              entry,
+              ...(ctx.traceparent ? { traceparent: ctx.traceparent } : {}),
+            },
+          );
         if (!remote)
           throw new AgentropyError(
             'NoCompatibleRoute',
             'No communication router is configured for remote targets',
           );
-        if (!ctx.idempotencyKey)
-          throw new AgentropyError(
-            'SchemaViolation',
-            'delegate requires a stepKey',
-            {
-              details: { reason: 'missingStepKey' },
-            },
-          );
-        return remote.delegate(
-          {
-            target: d.target,
-            input: d.input,
-            idempotencyKey: ctx.idempotencyKey,
-            correlationId: parent?.value.correlationId ?? ctx.taskId,
-            parentTaskId: ctx.taskId,
-            ...(d.deadline ? { deadline: d.deadline } : {}),
-          },
-          await agentPrincipal(ctx),
-        );
-      }
-      return tasks.delegate(
+        return remote.delegate(request, principal, entry);
+      };
+      // The step belongs to the parent, and is asked for before the target is looked at: a later attempt may name another
+      // one, here or at a peer, and gets the child that there is, also when that one's own records are gone.
+      const fingerprint = fingerprintOf([d.target, d.input ?? null]);
+      return doStep(
+        journal,
         {
-          target: d.target,
-          input: d.input,
-          idempotencyKey: ctx.idempotencyKey!,
-          correlationId: parent?.value.correlationId ?? ctx.taskId,
-          parentTaskId: ctx.taskId,
-          ...(d.deadline ? { deadline: d.deadline } : {}),
-          ...(d.budget ? { budget: d.budget } : {}),
+          id: `effect:${idempotencyKey}`,
+          key: ctx.stepKey ?? idempotencyKey,
+          run: ctx.signal,
+          taskId: ctx.taskId,
+          executionId: ctx.executionId,
+          operation: 'delegation.delegate',
+          ...(ctx.activation !== undefined
+            ? { activation: ctx.activation }
+            : {}),
+          ...(fingerprint !== undefined ? { fingerprint } : {}),
         },
-        await agentPrincipal(ctx),
-        ctx.traceparent ? { traceparent: ctx.traceparent } : {},
+        make,
       );
     },
-    getTask: async (input, ctx): Promise<TaskSnapshot> => {
-      const { taskId } = input as { taskId: string };
-      const r = remote ? await remoteChild(taskId, ctx) : undefined;
-      if (r) return remote!.snapshot(r);
-      const doc = await ownChild(taskId, ctx);
-      return toSnapshot(doc.value, doc.revision);
-    },
-    cancel: async (input, ctx) => {
+    getTask: (input, ctx): Promise<TaskSnapshot> =>
+      childSnapshot((input as { taskId: string }).taskId, ctx),
+    cancel: async (input, ctx): Promise<TaskSnapshot> => {
       const { taskId, reason } = input as { taskId: string; reason?: string };
       const r = remote ? await remoteChild(taskId, ctx) : undefined;
-      if (r) return remote!.cancel(taskId, await agentPrincipal(ctx));
-      await ownChild(taskId, ctx);
-      return tasks.cancel(taskId, await agentPrincipal(ctx), reason);
+      if (!r) await ownChild(taskId, ctx);
+      try {
+        return r
+          ? await remote!.cancel(taskId, await agentPrincipal(ctx))
+          : await tasks.cancel(taskId, await agentPrincipal(ctx), reason);
+      } catch (err) {
+        // The child has ended. If that is because it was cancelled, by an earlier attempt say, it is as the handler
+        // wants it (FIX-101): so the answer is the child, not a failure of the step that cancelled it.
+        if ((err as { code?: string }).code !== 'InvalidState') throw err;
+        if (r) await remote!.refresh(taskId);
+        const child = await childSnapshot(taskId, ctx);
+        if (child.status !== 'cancelled' && !child.cancelRequestedAt) throw err;
+        return child;
+      }
     },
     subscribe: async (input, ctx) => {
       const { source, filter } = input as {

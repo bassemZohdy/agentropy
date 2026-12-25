@@ -6,6 +6,7 @@ import {
   MemoryStore,
   type AgentDefinition,
   type ToolDescriptor,
+  type ToolProvider,
   type TrustedPrincipal,
 } from '@agentropy/core';
 import type { Store, StoreTx } from '@agentropy/core';
@@ -44,9 +45,7 @@ describe('D-04: provider failover', () => {
         throw new Error('connection refused');
       },
     });
-    const backup = new (class extends DirectToolProvider {
-      override readonly id = 'loopback';
-    })({
+    const second = new DirectToolProvider({
       'quote.read': () => {
         calls.push('backup');
         return { price: 42 };
@@ -57,6 +56,12 @@ describe('D-04: provider failover', () => {
         return { paymentId: 'p' };
       },
     });
+    const backup: ToolProvider = {
+      id: 'loopback',
+      version: second.version,
+      features: second.features,
+      invoke: (...call) => second.invoke(...call),
+    };
     const providers = new ToolProviderRegistry();
     providers.register(primary);
     providers.register(backup);
@@ -326,9 +331,10 @@ describe('N-02: isolation guarantee', () => {
         alice,
       );
     };
-    const ok = await run('logical');
-    expect(ok.snapshot?.bindings ?? []).toBeDefined();
+    const { taskId } = await run('logical');
     expect(await code(run('sandbox'))).toBe('GuaranteeUnavailable');
+    await app.runUntilIdle();
+    expect(await app.getResult(taskId, alice)).toBe('logical');
   });
 });
 

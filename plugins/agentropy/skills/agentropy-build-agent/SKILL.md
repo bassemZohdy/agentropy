@@ -31,7 +31,9 @@ const reminder: Agent<{ message: string; delayMs: number }> = {
 - Dispositions are `completed`, `failed` and `waiting`. Waiting carries a wake-up condition and a checkpoint.
 - Wake-ups are timers, events, child tasks, human actions and schedules. A waiting task holds no worker.
 - Instants (timers, deadlines) must be ISO-8601 with a zone. Local times without a zone are rejected.
-- Honor `inv.signal` (abort) in long work. `limits.maxActivationMs` (default 10 min) fences a handler that ignores it.
+- The same code runs again: an attempt that fails is followed by another one, and a waiting task is activated anew. Give every effect (`capabilities.invoke(capability, operation, input, { stepKey })`) a step key of its own. It names one effect of the whole task: asked for again, it returns the first result and does nothing, and a different request under it fails with `IdempotencyConflict`. An agent that acts on every event or every day therefore puts `inv.wakeReason.eventId`, `inv.wakeReason.firedAt` or `inv.activation` into the key, never the time of the current run.
+- Await every call, for example with `Promise.all`. A call that a handler leaves behind holds up the next attempt until it ends, and a promise derived from one (`call.then(...)`) that rejects unhandled ends the process.
+- Honor `ctx.signal` (abort) in long work. `limits.maxActivationMs` (default 10 min) fences a handler that ignores it.
 - Outcomes: unclassified errors and `Internal` are retried with backoff. Throw an `AgentropyError` with a specific code when a failure is final.
 
 ## 2. Create the app, instance and task
@@ -56,7 +58,7 @@ Rules that are easy to get wrong:
 - **Every write takes an idempotency key.** Repeating a call with the same key returns the same instance or task.
 - **Store choice:** `SqliteStore` for one host. `PostgresStore` when workers on several hosts share a database (it needs `pg`). `MemoryStore` loses everything on exit and is only for tests.
 - **Limits:** input, output, event and prompt sizes are bounded (`RuntimeLimits`: `maxInputBytes`, `maxOutputBytes` 1 MiB, `maxEventBytes` 256 KiB, `maxPromptBytes` 16 KiB). Oversized output fails the task.
-- **Side effects** need an idempotency key or reconciliation. The runtime gives at-least-once delivery, never exactly-once.
+- **Side effects** need an idempotency key or reconciliation. The runtime records what a step has returned and does not repeat it, but a crash between the effect and its record does: at-least-once delivery, never exactly-once.
 
 ## 3. Add capabilities
 
@@ -64,7 +66,7 @@ Rules that are easy to get wrong:
 |---|---|---|
 | Human approval | request a human action and wait on it | `docs/human-actions.md`, `pnpm example:expense-approval` |
 | React to events over time | event wake-ups and subscriptions | `pnpm example:price-watch` |
-| Tools (including MCP servers) | `McpToolProvider` plus the tool executor, which applies policy and audit | `docs/contracts/tool-v1.md` |
+| Tools (including MCP servers) | `McpToolProvider` plus the tool executor, which applies policy and audit. Declare `effect: 'read'` for a tool that only reads: it is called every time, and the others once per step key. `tool-use.call` wants a step key for both | `docs/contracts/tool-v1.md` |
 | Model calls | the `reasoning` capability, optionally `routedReasoning` for residency and data-class routing | `docs/contracts/capability-v1.md` |
 | Agent Skills | `createLocalApp({ ..., skills: { registry } })` with an `InMemorySkillRegistry`, then `skills: [{ id, versionRange }]` in the definition. The handler reads `ctx.skills` | `docs/contracts/skill-v1.md` |
 | Workflow engines | a `WorkflowEngine` adapter such as Conductor; `workflow.start` is journaled by step key | `docs/conformance-kit.md` |

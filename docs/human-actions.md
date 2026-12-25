@@ -80,7 +80,7 @@ All approval routes—including chat, web UI and API—must use the same command
 
 User-centric, tenant-isolated inbox entries have immutable event/request references and independently tracked markers: **delivered** (reached a client), **presented** (shown in a turn briefing or UI, with the presented revision), **read** (opened by the user), **acknowledged** (user dismissed/confirmed), **resolved** (underlying action or task reached a final state). Markers are timestamps, not a state machine; R-25 refers to this list. The runtime owns work state; the inbox owns user presentation metadata. A task may emit multiple progress updates but only actionable/significant changes should create user-visible entries.
 
-When a conversational turn begins, the main assistant fetches a bounded current, authorized snapshot. Push/SSE may update active clients, but disconnects require durable replay and reconciliation. User-specific briefing avoids repeatedly raising unchanged items; urgency change or a new action revision permits re-presentation.
+When a conversational turn begins, the main assistant fetches a bounded current, authorized snapshot. Push/SSE may update active clients, but disconnects require durable replay and reconciliation. User-specific briefing avoids repeatedly raising unchanged items; urgency change or a new action revision permits re-presentation. An entry counts as presented once the turn that was shown it gets through: an attempt that fails, or a turn that fails or is cancelled, makes it pending again (FIX-102; up to the last 50 entries of a task that is briefed again and again, [Agent v1](contracts/agent-v1.md#conversation-turn-model) revision 18).
 
 ## Shared effective priority (proposed formula)
 

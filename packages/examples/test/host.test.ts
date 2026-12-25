@@ -1,6 +1,10 @@
 // FEAT-028.8: container host — health and readiness answers, default-deny sample policy, no error details on the
 // unauthenticated port. The handler is called directly (the suite runs without sockets).
-import { BUILTIN_PROFILES, type TrustedPrincipal } from '@agentropy/core';
+import {
+  BUILTIN_PROFILES,
+  type AgentDefinition,
+  type TrustedPrincipal,
+} from '@agentropy/core';
 import { createLocalApp } from '@agentropy/runtime';
 import { SqliteStore } from '@agentropy/store-sqlite';
 import {
@@ -288,7 +292,7 @@ describe('container host (M3-08)', () => {
       new AllowListPolicy(
         'agent:create,delegation:delegate,task:dispatch,capability:notification:use',
       );
-    const definition = {
+    const definition: AgentDefinition = {
       id: 'stuck',
       version: '1.0.0',
       displayName: 'stuck',
@@ -301,7 +305,7 @@ describe('container host (M3-08)', () => {
       inputSchema: true,
       runtimeRequirements: { guarantees: [] },
       policyRef: { id: 'default', version: '1.0.0' },
-    } as const;
+    };
     const app = createLocalApp({
       store,
       pdp: policy(),
@@ -420,8 +424,8 @@ describe('container host (M3-08)', () => {
     const sent = await rpc('tok-a', 'SendMessage', {
       message: { role: 'ROLE_USER', messageId: 'm-1', parts: [{ text: 'hi' }] },
     });
-    const taskId = sent.result.task.id as string;
-    expect((await rpc('tok-a', 'GetTask', { id: taskId })).result.id).toBe(
+    const taskId = sent.result!.task!.id;
+    expect((await rpc('tok-a', 'GetTask', { id: taskId })).result?.id).toBe(
       taskId,
     );
     // Another peer in the same tenant: the task does not exist for it, and neither can it cancel it.
@@ -431,8 +435,8 @@ describe('container host (M3-08)', () => {
     expect((await rpc('tok-b', 'CancelTask', { id: taskId })).error?.code).toBe(
       -32001,
     );
-    expect((await rpc('tok-b', 'ListTasks', {})).result.tasks).toEqual([]);
-    expect((await rpc('tok-a', 'ListTasks', {})).result.tasks).toHaveLength(1);
+    expect((await rpc('tok-b', 'ListTasks', {})).result?.tasks).toEqual([]);
+    expect((await rpc('tok-a', 'ListTasks', {})).result?.tasks).toHaveLength(1);
   });
 
   it('exports spans and metrics to an OTLP/HTTP collector when AGENTROPY_OTLP_ENDPOINT is set, and loads nothing without it (FEAT-037.3)', async () => {

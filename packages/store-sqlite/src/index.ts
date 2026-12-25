@@ -11,6 +11,7 @@ import {
   indexValues,
   staleRevision,
   storeClosed,
+  transactionEnded,
   type CollectionName,
   type FindOptions,
   type Store,
@@ -43,12 +44,13 @@ const isBusy = (err: unknown) =>
 /**
  * SQLite errors never leave the adapter raw (a message can carry SQL text), as in the PostgreSQL adapter: a lock another
  * process keeps past `lockTimeoutMs` is a retryable Timeout, a file or disk that cannot be used ProviderUnavailable
- * (retryable), anything else Internal. Only the result code and SQLite's fixed description of it are kept.
+ * (retryable), anything else Internal. Only the result code and SQLite's fixed description of it are kept, and `kind`,
+ * by which the runtime knows whose failure it is (FIX-103).
  */
 function fromSqlite(err: unknown): unknown {
   const code = sqliteCode(err);
   if (code === undefined) return err;
-  const details = { sqliteCode: code };
+  const details = { kind: 'store', sqliteCode: code };
   if (isBusy(err))
     return new AgentropyError(
       'Timeout',
@@ -248,13 +250,16 @@ export class SqliteStore implements Store {
     return this.mutex.run(async () => {
       if (this.closed) throw storeClosed();
       this.failure = undefined;
+      const state = { ended: false };
       try {
         await this.withLock('BEGIN IMMEDIATE', queuedAt);
-        const result = await fn(this.tx());
+        const result = await fn(this.tx(state));
+        state.ended = true;
         if (this.failure) throw this.failure; // the callback carried on after it
         await this.withLock('COMMIT', performance.now());
         return result;
       } catch (err) {
+        state.ended = true;
         rollback(this.db);
         throw fromSqlite(err);
       }
@@ -332,9 +337,13 @@ export class SqliteStore implements Store {
     );
   }
 
-  private tx(): StoreTx {
+  private tx(state: { ended: boolean }): StoreTx {
+    const run = <T>(sql: string, use: (st: StatementSync) => T): T => {
+      if (state.ended) throw transactionEnded();
+      return this.run(sql, use);
+    };
     const get = <T>(c: CollectionName, id: string) => {
-      const r = this.run(
+      const r = run(
         `SELECT id, revision, seq, value FROM ${table(c)} WHERE id = ?`,
         (st) => st.get(id) as Row | undefined,
       );
@@ -359,7 +368,7 @@ export class SqliteStore implements Store {
           'value',
           ...fields.map(col),
         ].join(', ');
-        this.run(
+        run(
           `INSERT INTO ${table(c)} (${cols}) VALUES (${['?', '?', '?', '?', ...fields.map(() => '?')].join(', ')})`,
           (st) =>
             st.run(
@@ -376,7 +385,7 @@ export class SqliteStore implements Store {
           'value = ?',
           ...fields.map((f) => `${col(f)} = ?`),
         ].join(', ');
-        this.run(`UPDATE ${table(c)} SET ${sets} WHERE id = ?`, (st) =>
+        run(`UPDATE ${table(c)} SET ${sets} WHERE id = ?`, (st) =>
           st.run(
             revision,
             json,
@@ -418,7 +427,7 @@ export class SqliteStore implements Store {
         if (!cur) throw staleRevision(c, id, 'missing', expected);
         if (cur.revision !== expected)
           throw staleRevision(c, id, 'revision', expected, cur.revision);
-        this.run(`DELETE FROM ${table(c)} WHERE id = ?`, (st) => st.run(id));
+        run(`DELETE FROM ${table(c)} WHERE id = ?`, (st) => st.run(id));
       },
       find: async <T, C extends CollectionName>(
         c: C,
@@ -478,7 +487,7 @@ export class SqliteStore implements Store {
           o.limit !== undefined
             ? `LIMIT ${Math.max(0, Math.floor(o.limit))}`
             : '';
-        const rows = this.run(
+        const rows = run(
           `SELECT id, revision, seq, value FROM ${table(c)} ${where} ORDER BY ${order} ${limit}`,
           (st) => st.all(...params) as unknown as Row[],
         );

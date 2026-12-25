@@ -30,9 +30,19 @@ import {
   type WakeupRequest,
 } from '@agentropy/core';
 import { randomUUID } from 'node:crypto';
+import { recorded } from './effects.js';
 import type { InMemoryImplementationProviderRegistry } from './implementation.js';
 import { LeaseGrace } from './lease-grace.js';
 import { DEFAULT_LIMITS } from './limits.js';
+import {
+  Downtime,
+  hasReason,
+  isConflict,
+  isOutage,
+  LONGEST_PAUSE_MS,
+  outlastOutage,
+  pause,
+} from './outage.js';
 import {
   DEFAULT_RETRY,
   hashKey,
@@ -74,17 +84,22 @@ export interface RuntimeOptions {
   cancelGraceMs?: number;
   /** Largest serialized task output; a larger one fails the task with `SchemaViolation` (default 1 MiB, FEAT-040.2). */
   maxOutputBytes?: number;
-  /** Longest one activation may run before it is aborted and fenced (default 10 min, FEAT-037.2). */
+  /**
+   * Longest one activation may run before it is aborted and fenced (default 10 min, FEAT-037.2). Time in which the store
+   * does not answer the worker's heartbeat is not counted (FIX-103).
+   */
   maxActivationMs?: number;
   /**
    * Called with every failure the pool contains instead of letting it escape as an unhandled rejection: a
-   * disposition that could not be written, a cancel or timeout fence that failed. Counted as
-   * `agentropy.scheduler.errors` either way.
+   * disposition that could not be written, a cancel or timeout fence that failed, a call that a handler left behind when
+   * it returned and that failed after that (FIX-104). The first failure of the store in an outage is reported too.
+   * Counted as `agentropy.scheduler.errors` either way.
    */
   onError?: (error: AgentropyError) => void;
   /** Bounded execution history kept per task (R-37); older terminal executions are pruned. */
   keepExecutions?: number;
-  skills?: (task: TaskRecord) => SkillAccess;
+  /** The skills of a task; the signal is the handler's. */
+  skills?: (task: TaskRecord, signal: AbortSignal) => SkillAccess;
   /** Outbox relay drained on every tick and when the pool goes idle (R-29). */
   relay?: { drain(): Promise<number> };
   /** ADR-0024 gate: bounded re-checks after a policy outage (default 1 s doubling to 5 min, 8 evaluations). */
@@ -105,16 +120,16 @@ interface Admission {
   grantRef?: string;
 }
 
+const notPinned = async (id: string): Promise<never> => {
+  throw new AgentropyError(
+    'CapabilityNotDeclared',
+    `Skill ${id} is not pinned`,
+  );
+};
 const EMPTY_SKILLS: SkillAccess = {
   list: () => [],
-  instructions: async (id) =>
-    Promise.reject(
-      new AgentropyError('CapabilityNotDeclared', `Skill ${id} is not pinned`),
-    ),
-  resource: async (id) =>
-    Promise.reject(
-      new AgentropyError('CapabilityNotDeclared', `Skill ${id} is not pinned`),
-    ),
+  instructions: notPinned,
+  resource: notPinned,
 };
 
 /**
@@ -172,20 +187,6 @@ const sleepUnref = (ms: number) =>
 const addMs = (iso: string, ms: number) =>
   new Date(Date.parse(iso) + ms).toISOString();
 
-const hasReason = (err: AgentropyError, reason: string) =>
-  err.details?.['reason'] === reason;
-
-/**
- * What a store reports while it cannot answer (FIX-093): out of reach, or a statement or lock that took too long; also as
- * the reason why an audit record could not be written. A closed store is not coming back.
- */
-const isOutage = (err: unknown): boolean =>
-  isAgentropyError(err, 'AuditCommitUnavailable')
-    ? isOutage(err.cause)
-    : (isAgentropyError(err, 'ProviderUnavailable') ||
-        isAgentropyError(err, 'Timeout')) &&
-      !hasReason(err, 'closed');
-
 /** An execution leased by this worker, with its task. */
 interface Leased {
   exec: StoredDocument<StoredExecution>;
@@ -209,12 +210,19 @@ export class AgentRuntime {
       release: () => void;
       controller: AbortController;
       taskId: string;
-      /** The handler has been called and has not returned: only then is there something to fence. */
-      handling: boolean;
+      /**
+       * `running` while the handler runs, and `ending` from when it returns until the calls it has started are over: in
+       * both there is something to fence. Undefined before and after.
+       */
+      phase?: 'running' | 'ending';
+      /** Calls of the handler that have an effect and are not over. */
+      calls: Set<Promise<unknown>>;
     }
   >();
   /** Which expired leases of other workers are left alone after an outage; see `recoverExpiredLeases`. */
   private readonly grace: LeaseGrace;
+  /** While the leases of the running executions cannot be renewed; see `handle`. */
+  private readonly downtime = new Downtime();
   private readonly o: Required<
     Omit<RuntimeOptions, 'skills' | 'relay' | 'onError'>
   > &
@@ -259,23 +267,69 @@ export class AgentRuntime {
     access: () => Promise<T>,
     over: () => boolean,
   ): Promise<T | undefined> {
-    const longest = Math.min(1_000, this.o.leaseMs / 4);
+    const longest = Math.min(LONGEST_PAUSE_MS, this.o.leaseMs / 4);
     for (let tries = 0; !over(); tries++) {
       try {
         return await access();
       } catch (err) {
-        const conflict =
-          isAgentropyError(err, 'StaleRevision') &&
-          hasReason(err, 'serialization');
-        if (!conflict && !isOutage(err)) throw err;
+        if (!isConflict(err) && !isOutage(err)) throw err;
         this.noteOutage(err);
         if (tries === 0) this.report(err);
       }
-      await new Promise((r) =>
-        setTimeout(r, Math.min(50 * 2 ** tries, longest)),
-      );
+      await pause(tries, longest);
     }
     return undefined;
+  }
+
+  /** What a handler asks for waits for the store like the work of the worker itself (FIX-103), until it is aborted. */
+  private forHandler<T>(
+    signal: AbortSignal,
+    access: (again: boolean) => Promise<T>,
+  ): Promise<T> {
+    return outlastOutage(access, {
+      signal,
+      noted: (err) => {
+        this.noteOutage(err);
+        this.report(err);
+      },
+    });
+  }
+
+  /**
+   * A call a handler has started. The handler may look at it later, or never, and Node ends a process in which a
+   * rejection has no handler at that moment: the failure is the handler's to see, and must not take the other executions
+   * down (FIX-104). One that comes when the handler has returned is reported instead.
+   */
+  private contained<T>(
+    executionId: string,
+    call: Promise<T>,
+    hasEffect = false,
+  ): Promise<T> {
+    const calls = this.running.get(executionId)?.calls;
+    if (hasEffect) calls?.add(call);
+    call
+      .catch((err: unknown) => {
+        if (!this.handlerRuns(executionId)) this.report(err);
+      })
+      .finally(() => calls?.delete(call));
+    return call;
+  }
+
+  private handlerRuns(executionId: string): boolean {
+    return this.running.get(executionId)?.phase === 'running';
+  }
+
+  /**
+   * A handler that has returned, that has been given up on or that is being handed over can start nothing more: the next
+   * attempt or activation of its task may be running by now, here or in another worker, and do the same (FIX-101).
+   */
+  private assertHandlerRuns(executionId: string): void {
+    if (!this.handlerRuns(executionId) || this.abandoned.has(executionId))
+      throw new AgentropyError(
+        'StaleRevision',
+        'The activation is over: its handler has returned or lost the lease',
+        { details: { reason: 'fenced' } },
+      );
   }
 
   /**
@@ -317,7 +371,7 @@ export class AgentRuntime {
   }
 
   private async dispatch(): Promise<number> {
-    await this.renewLeases();
+    await this.renew(false);
     const confirmed = await this.startUnconfirmed();
     await this.recoverExpiredLeases();
     await this.o.relay?.drain();
@@ -402,7 +456,7 @@ export class AgentRuntime {
       release,
       controller,
       taskId: task.id,
-      handling: false,
+      calls: new Set(),
     });
     void this.execute(exec, task, controller)
       .catch((err: unknown) => this.report(err))
@@ -458,14 +512,18 @@ export class AgentRuntime {
   /**
    * Lease heartbeat (M2-01): extend the lease of every execution this pool is still running, so another worker
    * sharing the store does not recover it as lost while it makes progress. Fenced by state and epoch. Called by
-   * every tick and, independently of ticks, by the heartbeat timer of a started app (FIX-051).
+   * the heartbeat timer of a started app (FIX-051); every tick does the same.
    */
   async renewLeases(): Promise<number> {
+    return this.renew(true);
+  }
+
+  private async renew(heartbeat: boolean): Promise<number> {
     if (!this.running.size) return 0;
     const ids = [...this.running.keys()];
     const cancelled: string[] = [];
     const fenced: string[] = [];
-    const renewal = this.store.transaction(async (tx) => {
+    const extend = async (tx: StoreTx) => {
       cancelled.length = fenced.length = 0;
       let n = 0;
       for (const id of ids) {
@@ -485,18 +543,20 @@ export class AgentRuntime {
         if (t?.value.cancelRequestedAt) cancelled.push(id);
       }
       return n;
-    });
-    const renewed = await renewal.catch((err: unknown) => {
-      this.noteOutage(err); // a heartbeat runs beside the ticks
-      throw err;
-    });
+    };
+    const renewed = await this.downtime
+      .of(() => this.store.transaction(extend), heartbeat)
+      .catch((err: unknown) => {
+        this.noteOutage(err); // a heartbeat runs beside the ticks
+        throw err;
+      });
     for (const id of fenced) {
       const r = this.running.get(id);
       if (!r || r.controller.signal.aborted) continue;
       r.controller.abort(
         new AgentropyError('StaleRevision', 'Execution lease was lost'),
       );
-      this.guard(this.fence(id));
+      this.guard(this.fence(id, r.controller));
     }
     for (const id of cancelled) {
       const r = this.running.get(id);
@@ -562,6 +622,15 @@ export class AgentRuntime {
           ),
         );
     }
+    // Another worker is to find on record what the handlers have done, so their calls get a moment to end now that they
+    // are aborted and no more of them can start. If the store does not come back within two of the pauses in which it is
+    // asked, the leases cannot be given up either. Nobody renews them meanwhile.
+    await Promise.race([
+      Promise.allSettled(
+        ids.flatMap((id) => [...(this.running.get(id)?.calls ?? [])]),
+      ),
+      sleepUnref(Math.min(2 * LONGEST_PAUSE_MS, this.o.leaseMs / 2)),
+    ]);
     let handedOver = ids.length;
     try {
       await this.store.transaction(async (tx) => {
@@ -980,24 +1049,47 @@ export class AgentRuntime {
     await this.settle(exec, disposition, codecVersion);
   }
 
-  /** Calls the handler, for at most `maxActivationMs`: then it is aborted, and fenced if it ignores the signal. */
-  private async handle<T>(
+  /**
+   * Calls the handler, for at most `maxActivationMs`: then it is aborted, and fenced if it ignores the signal. The time
+   * in which the heartbeat gets no answer from the store does not count, because the calls of the handler wait for it
+   * (FIX-103). A call that fails while the heartbeat gets through is not waited for without end.
+   *
+   * Unless the task is completed, the calls the handler has left behind belong to the activation: the next attempt or
+   * activation starts when they are over and on record, or else it would repeat them (FIX-101). That is how it is when one
+   * of several calls made at a time fails, and the handler with it.
+   */
+  private async handle(
     executionId: string,
     controller: AbortController,
-    call: () => Promise<T>,
-  ): Promise<T> {
+    call: () => Promise<AgentDisposition<unknown>>,
+  ): Promise<AgentDisposition<unknown>> {
     const entry = this.running.get(executionId);
-    const limit = setTimeout(
-      () => this.guard(this.timeoutRunning(executionId, controller)),
-      this.o.maxActivationMs,
-    );
-    limit.unref();
-    if (entry) entry.handling = true;
+    let limit: NodeJS.Timeout;
+    this.downtime.answered(); // the store has just given us the task: an outage that nobody waited for is over
+    let counted = this.downtime.ms;
+    const allow = (ms: number) => {
+      limit = setTimeout(() => {
+        const away = this.downtime.ms - counted;
+        counted += away;
+        if (away > 0) allow(away);
+        else this.guard(this.timeoutRunning(executionId, controller));
+      }, ms);
+      limit.unref();
+    };
+    allow(this.o.maxActivationMs);
+    if (entry) entry.phase = 'running';
+    let completed = false;
     try {
-      return await call();
+      const disposition = await call();
+      completed = disposition.kind === 'completed';
+      return disposition;
     } finally {
-      if (entry) entry.handling = false;
-      clearTimeout(limit);
+      if (entry) {
+        entry.phase = 'ending';
+        if (!completed) await Promise.allSettled(entry.calls);
+        delete entry.phase;
+      }
+      clearTimeout(limit!);
     }
   }
 
@@ -1379,7 +1471,7 @@ export class AgentRuntime {
     controller.abort(
       new AgentropyError('Timeout', 'Activation exceeded maxActivationMs'),
     );
-    await this.fence(executionId, async (tx) => {
+    await this.fence(executionId, controller, async (tx) => {
       const e = await tx.get<StoredExecution>('executions', executionId);
       if (e?.value.state === 'running') await this.lose(tx, e);
     });
@@ -1393,7 +1485,7 @@ export class AgentRuntime {
     controller.abort(
       new AgentropyError('TaskCancelled', 'Task cancellation requested'),
     );
-    await this.fence(executionId, async (tx) => {
+    await this.fence(executionId, controller, async (tx) => {
       const e = await tx.get<StoredExecution>('executions', executionId);
       if (!e || e.value.state !== 'running') return;
       assertTransition(EXECUTION_MACHINE, 'running', 'lost', 'E8');
@@ -1418,15 +1510,18 @@ export class AgentRuntime {
    */
   private async fence(
     executionId: string,
+    { signal }: AbortController,
     write?: (tx: StoreTx) => Promise<void>,
   ): Promise<void> {
-    const hangs = () => this.running.get(executionId)?.handling === true;
+    const hangs = () => this.running.get(executionId)?.phase !== undefined;
     await sleepUnref(this.o.cancelGraceMs);
-    if (write)
+    if (write) {
+      if (hangs()) await recorded(signal); // what it has done comes first (FIX-101)
       await this.outlast(
         () => this.store.transaction(write),
         () => !hangs(),
       );
+    }
     if (hangs()) this.forget(executionId);
   }
 
@@ -1471,21 +1566,65 @@ export class AgentRuntime {
         traceparent,
       ),
       progress: {
-        report: async (p) => {
-          await this.store.transaction(async (tx) => {
-            const cur = (await tx.get<TaskRecord>('tasks', t.taskId))!;
-            await this.o.tasks.emit(
-              tx,
-              cur.value,
-              cur.revision,
-              'agentProgressUpdated',
-              p,
-            );
-          });
+        report: (p) => {
+          const eventId = this.o.tasks.newId('event');
+          const emit = (again: boolean) =>
+            this.store.transaction(async (tx) => {
+              if (again && (await tx.get('outbox', eventId))) return;
+              const cur = (await tx.get<TaskRecord>('tasks', t.taskId))!;
+              await this.o.tasks.emit(
+                tx,
+                cur.value,
+                cur.revision,
+                'agentProgressUpdated',
+                p,
+                eventId,
+              );
+            });
+          const report = async () => {
+            this.assertHandlerRuns(exec.id);
+            await this.forHandler(controller.signal, emit);
+          };
+          return this.contained(exec.id, report());
         },
       },
-      skills: this.o.skills?.(t) ?? EMPTY_SKILLS,
+      skills: this.containedAccess(
+        exec.id,
+        this.o.skills?.(t, controller.signal) ?? EMPTY_SKILLS,
+      ),
     };
+  }
+
+  /** What the host gives handlers to call directly, all of it, with its failures contained like those of the rest. */
+  private containedAccess<T extends object>(executionId: string, access: T): T {
+    // Not a proxy of the object itself: that would have to show the methods of a frozen one as they are.
+    const shell = Object.create(Object.getPrototypeOf(access) as object) as T;
+    const get = (name: PropertyKey): unknown => {
+      const member: unknown = Reflect.get(access, name);
+      if (typeof member !== 'function') return member;
+      return (...args: unknown[]): unknown => {
+        const result: unknown = Reflect.apply(member, access, args);
+        return result instanceof Promise
+          ? this.contained(executionId, result)
+          : result;
+      };
+    };
+    return new Proxy(shell, {
+      has: (_, name) => Reflect.has(access, name),
+      get: (_, name) => get(name),
+      // The next two are for a handler that spreads it.
+      ownKeys: () => Reflect.ownKeys(access),
+      getOwnPropertyDescriptor: (_, name) => {
+        const own = Reflect.getOwnPropertyDescriptor(access, name);
+        return (
+          own && {
+            value: get(name),
+            ...(own.enumerable ? { enumerable: true } : {}),
+            configurable: true,
+          }
+        );
+      },
+    });
   }
 
   /** The only handler effect surface: pinned bindings, declared operations, step keys, fresh authorization. */
@@ -1533,8 +1672,11 @@ export class AgentRuntime {
         operation: string,
         input: I,
         options: { stepKey?: string } = {},
-      ): Promise<O> =>
-        traced(capabilityId, operation, async (span) => {
+      ): Promise<O> => {
+        let hasEffect = false; // known when `traced` returns: nothing is awaited before it is set
+        const result = traced(capabilityId, operation, async (span) => {
+          this.assertHandlerRuns(executionId);
+          const callId = randomUUID();
           const binding = t.snapshot.bindings.find(
             (b) => b.id === capabilityId,
           );
@@ -1554,80 +1696,91 @@ export class AgentRuntime {
               `${capabilityId}.${operation} is not declared`,
               { details: { id: capabilityId, operation } },
             );
+          hasEffect = op.effect !== 'read';
           if (op.effect === 'external' && !options.stepKey)
             throw new AgentropyError(
               'SchemaViolation',
               `${capabilityId}.${operation} requires a stepKey`,
               { details: { reason: 'missingStepKey' } },
             );
-          // SEC-02: every protected (non-read) effect re-validates the delegated grant; no stale Allow.
-          if (op.effect !== 'read' && t.grantRef && this.o.tasks.o.grants) {
-            const status = await this.o.tasks.o.grants
-              .check(t.grantRef, t.tenantId)
-              .catch(() => {
-                throw new AgentropyError(
-                  'PolicyDecisionUnavailable',
-                  'Grant status unavailable',
-                );
-              });
-            if (status !== 'valid')
-              throw new AgentropyError(
-                'AuthorityExpired',
-                `Delegated authority ${status}`,
-                { details: { status } },
-              );
-          }
-          await enforcePolicy(
-            this.o.tasks.o.pdp,
-            {
-              principal,
-              action: op.permission,
-              resource: {
-                type: 'capability',
-                id: capabilityId,
-                tenantId: t.tenantId,
-              },
-            },
-            signal,
-          );
-          // The operation's declared input, before the provider sees it (FEAT-071): a malformed input fails the call
-          // with a SchemaViolation, which is not retried.
-          validateAgainst(
-            op.inputSchema,
-            input,
-            `${capabilityId}.${operation} input`,
-          );
           const provider = this.o.capabilityProviders.get(binding.providerId);
-          if (!provider)
-            throw new AgentropyError(
-              'ProviderUnavailable',
-              `Capability provider ${binding.providerId} is not available`,
-              { details: { id: capabilityId } },
+          const call = async () => {
+            // SEC-02: every protected (non-read) effect re-validates the delegated grant; no stale Allow.
+            if (op.effect !== 'read' && t.grantRef && this.o.tasks.o.grants) {
+              const status = await this.o.tasks.o.grants
+                .check(t.grantRef, t.tenantId)
+                .catch(() => {
+                  throw new AgentropyError(
+                    'PolicyDecisionUnavailable',
+                    'Grant status unavailable',
+                  );
+                });
+              if (status !== 'valid')
+                throw new AgentropyError(
+                  'AuthorityExpired',
+                  `Delegated authority ${status}`,
+                  { details: { status } },
+                );
+            }
+            await enforcePolicy(
+              this.o.tasks.o.pdp,
+              {
+                principal,
+                action: op.permission,
+                resource: {
+                  type: 'capability',
+                  id: capabilityId,
+                  tenantId: t.tenantId,
+                },
+              },
+              signal,
             );
-          return provider.invoke<I, O>(operation, input, {
-            tenantId: t.tenantId,
-            taskId: t.taskId,
-            executionId,
-            principalId: principal.id,
-            ...(principal.delegatedAuthorityRef
-              ? { delegatedAuthorityRef: principal.delegatedAuthorityRef }
-              : {}),
-            ...(options.stepKey
-              ? {
-                  stepKey: options.stepKey,
-                  idempotencyKey: hashKey(
-                    t.tenantId,
-                    t.taskId,
-                    capabilityId,
-                    operation,
-                    options.stepKey,
-                  ),
-                }
-              : {}),
-            ...(span.traceparent ? { traceparent: span.traceparent } : {}),
-            signal,
-          });
-        }),
+            // The operation's declared input, before the provider sees it (FEAT-071): a malformed input fails the call
+            // with a SchemaViolation, which is not retried.
+            validateAgainst(
+              op.inputSchema,
+              input,
+              `${capabilityId}.${operation} input`,
+            );
+            if (!provider)
+              throw new AgentropyError(
+                'ProviderUnavailable',
+                `Capability provider ${binding.providerId} is not available`,
+                { details: { id: capabilityId } },
+              );
+            return provider.invoke<I, O>(operation, input, {
+              tenantId: t.tenantId,
+              taskId: t.taskId,
+              executionId,
+              activation: t.activation,
+              principalId: principal.id,
+              ...(principal.delegatedAuthorityRef
+                ? { delegatedAuthorityRef: principal.delegatedAuthorityRef }
+                : {}),
+              ...(options.stepKey
+                ? {
+                    stepKey: options.stepKey,
+                    idempotencyKey: hashKey(
+                      t.tenantId,
+                      t.taskId,
+                      capabilityId,
+                      operation,
+                      options.stepKey,
+                    ),
+                  }
+                : {}),
+              callId,
+              ...(span.traceparent ? { traceparent: span.traceparent } : {}),
+              signal,
+            });
+          };
+          // Made again as a whole while the store is away (FIX-103): what allowed it a while ago may not hold any more.
+          return provider?.repeatable?.(operation)
+            ? this.forHandler(signal, call)
+            : call();
+        });
+        return this.contained(executionId, result, hasEffect);
+      },
     };
   }
 }

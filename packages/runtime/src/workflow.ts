@@ -8,9 +8,10 @@
 import {
   AgentropyError,
   type CapabilityInvocationContext,
-  type Store,
   type WorkflowEngine,
 } from '@agentropy/core';
+import { once, type Journal } from './effects.js';
+import { outside } from './outage.js';
 
 /** Source of the completion events; subscribe with `{ source: WORKFLOW_SOURCE, filter: { runId } }`. */
 export const WORKFLOW_SOURCE = 'workflow';
@@ -23,7 +24,7 @@ export function workflowOperationHandlers(
    * holds even for engines that ignore the idempotency key (Conductor OSS does). A crash between the engine's
    * answer and the journal write can still start a second run; the engine's own idempotency covers that window.
    */
-  journal?: { store: Store; now: () => string },
+  journal?: Journal,
 ): Record<
   string,
   (input: unknown, ctx: CapabilityInvocationContext) => Promise<unknown>
@@ -44,30 +45,35 @@ export function workflowOperationHandlers(
             details: { reason: 'missingStepKey' },
           },
         );
-      const effectId = `effect:${ctx.idempotencyKey}`;
-      if (journal) {
-        const done = await journal.store.transaction((tx) =>
-          tx.get<{ result: unknown }>('effects', effectId),
+      const { workflow, input: runInput } = input as {
+        workflow: string;
+        input?: unknown;
+      };
+      const { tenantId, taskId, idempotencyKey } = ctx;
+      const start = () =>
+        outside('workflow', () =>
+          engine.start(workflow, runInput, {
+            tenantId,
+            taskId,
+            idempotencyKey,
+          }),
         );
-        if (done) return done.value.result;
-      }
-      const run = await engine.start(input.workflow, input.input, {
-        tenantId: ctx.tenantId,
-        taskId: ctx.taskId,
-        idempotencyKey: ctx.idempotencyKey,
-      });
-      if (journal)
-        await journal.store.transaction(async (tx) => {
-          if (await tx.get('effects', effectId)) return;
-          await tx.insert('effects', effectId, {
-            taskId: ctx.taskId,
-            operation: 'workflow.start',
-            ...(ctx.stepKey ? { stepKey: ctx.stepKey } : {}),
-            result: run,
-            at: journal.now(),
-          });
-        });
-      return run;
+      if (!journal) return start();
+      return once(
+        journal,
+        {
+          key: ctx.stepKey ?? idempotencyKey,
+          run: ctx.signal,
+          executionId: ctx.executionId,
+          ...(ctx.activation !== undefined
+            ? { activation: ctx.activation }
+            : {}),
+          id: `effect:${idempotencyKey}`,
+          taskId,
+          operation: 'workflow.start',
+        },
+        start,
+      );
     },
     status: async (raw, ctx) => {
       const { runId } = (raw ?? {}) as { runId?: string };
@@ -76,7 +82,9 @@ export function workflowOperationHandlers(
           'SchemaViolation',
           'workflow.status needs a runId',
         );
-      return engine.status(runId, { tenantId: ctx.tenantId });
+      return outside('workflow', () =>
+        engine.status(runId, { tenantId: ctx.tenantId }),
+      );
     },
   };
 }

@@ -35,6 +35,7 @@ import {
 } from './lifecycle.js';
 import semver from 'semver';
 import { parse as parseYaml } from 'yaml';
+import { outlastOutage } from './outage.js';
 import { recordAudit, type SecurityServices } from './tools.js';
 
 /** Bounds of a registered skill folder (it is hashed and read whole on every load). */
@@ -536,6 +537,8 @@ export class PinnedSkillAccess implements SkillAccess {
     private readonly loader: FileSystemSkillLoader,
     private readonly registry: InMemorySkillRegistry,
     private readonly pins: readonly SkillPin[],
+    /** Ends a wait for the store (FIX-103). */
+    private readonly signal?: AbortSignal,
   ) {}
 
   list(): SkillMetadata[] {
@@ -544,12 +547,24 @@ export class PinnedSkillAccess implements SkillAccess {
       .filter((m): m is SkillMetadata => m !== undefined);
   }
 
-  async instructions(skillId: string): Promise<string> {
-    return this.loader.instructions(this.pin(skillId));
+  instructions(skillId: string): Promise<string> {
+    return this.read(skillId, (pin) => this.loader.instructions(pin));
   }
 
-  async resource(skillId: string, relativePath: string): Promise<Uint8Array> {
-    return this.loader.resource(this.pin(skillId), relativePath);
+  resource(skillId: string, relativePath: string): Promise<Uint8Array> {
+    return this.read(skillId, (pin) => this.loader.resource(pin, relativePath));
+  }
+
+  /** Whether the skill may still be used is asked of the store, for which this waits (FIX-103). */
+  private async read<T>(
+    skillId: string,
+    access: (pin: SkillPin) => Promise<T>,
+  ): Promise<T> {
+    const pin = this.pin(skillId);
+    return outlastOutage(
+      () => access(pin),
+      this.signal ? { signal: this.signal } : {},
+    );
   }
 
   /** Script execution is outside Skill v1. */
