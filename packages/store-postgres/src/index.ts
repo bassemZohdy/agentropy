@@ -93,6 +93,12 @@ interface TxState {
 
 const keyOf = (c: CollectionName, id: string) => `${c}\u0000${id}`;
 
+/**
+ * Finds the documents that PostgreSQL may refuse to read as JSON: with a NUL character, or with half of a surrogate pair,
+ * which is what is left of an emoji when a text is cut to a length. `JSON.stringify` writes both as escapes.
+ */
+const UNREADABLE = String.raw`(strpos(value, E'\\u0000') > 0 OR strpos(value, E'\\ud') > 0)`;
+
 export interface PgResult<R> {
   rows: R[];
   /** node-postgres */
@@ -678,9 +684,9 @@ export class PostgresStore implements Store {
           `CREATE INDEX "x_${c}_${f}" ON ${this.t(c)} ("n_${f}", "s_${f}", seq)`,
         );
       }
-      // Backfilled by the server in one statement, like `indexValues` does per document: numbers and booleans
-      // (1/0) fill the numeric column, strings the text column, anything else stays null. (A row per round trip
-      // took hours on a large table while holding the migration lock.)
+      // Backfilled by the server, not row by row, like `indexValues` does per document: numbers and booleans (1/0) fill
+      // the numeric column, strings the text column, anything else stays null. (A row per round trip took hours on a
+      // large table while holding the migration lock.)
       const json = (f: string) => `(value::jsonb -> '${f}')`;
       await db.query(
         `UPDATE ${this.t(c)} SET ${missing
@@ -689,8 +695,47 @@ export class PostgresStore implements Store {
               `"n_${f}" = CASE jsonb_typeof${json(f)} WHEN 'number' THEN (${json(f)} #>> '{}')::double precision WHEN 'boolean' THEN CASE WHEN (${json(f)} #>> '{}')::boolean THEN 1 ELSE 0 END END, ` +
               `"s_${f}" = CASE WHEN jsonb_typeof${json(f)} = 'string' THEN ${json(f)} #>> '{}' END`,
           )
-          .join(', ')}`,
+          .join(', ')} WHERE NOT ${UNREADABLE}`,
       );
+      await this.backfillUnreadable(db, c, missing);
+    }
+  }
+
+  /** The same for the few documents that the server cannot read: they are read here, a hundred at a time (FIX-109). */
+  private async backfillUnreadable(
+    db: PgClient,
+    c: CollectionName,
+    fields: readonly string[],
+  ) {
+    const list = (part: (field: string, i: number) => string) =>
+      fields.map(part).join(', ');
+    const update =
+      `UPDATE ${this.t(c)} t SET ${list((f, i) => `"n_${f}" = v.n${i}, "s_${f}" = v.s${i}`)} ` +
+      `FROM unnest($1::text[], ${list((_, i) => `$${2 * i + 2}::float8[], $${2 * i + 3}::text[]`)}) ` +
+      `AS v(id, ${list((_, i) => `n${i}, s${i}`)}) WHERE t.id = v.id`;
+    for (let last = ''; ;) {
+      const { rows } = await db.query<{ id: string; value: string }>(
+        `SELECT id, value FROM ${this.t(c)} WHERE ${UNREADABLE} AND id > $1 ORDER BY id LIMIT 100`,
+        [last],
+      );
+      if (!rows.length) return;
+      const docs = rows.map(
+        (r) => JSON.parse(r.value) as Record<string, unknown> | null,
+      );
+      const columns = fields.flatMap((f) => {
+        const values = docs.map((d) => d?.[f]);
+        return [
+          values.map((v) =>
+            typeof v === 'number' || typeof v === 'boolean' ? Number(v) : null,
+          ),
+          // A text column holds no NUL.
+          values.map((v) =>
+            typeof v === 'string' ? v.replaceAll('\u0000', '') : null,
+          ),
+        ];
+      });
+      await db.query(update, [rows.map((r) => r.id), ...columns]);
+      last = rows.at(-1)!.id;
     }
   }
 
