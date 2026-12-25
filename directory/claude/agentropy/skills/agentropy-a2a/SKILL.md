@@ -41,17 +41,21 @@ Rules that matter:
 ## Call remote agents (outbound)
 
 - `A2ACommunicationProvider` is the client. It needs `allowEndpoint: (url: URL) => boolean`, the endpoints it may call (exact origins, `https:` unless `allowHttp: true`): an agent can name any endpoint in `delegation.delegate`, and anything outside the list is `PermissionDenied` before the credential is looked up or a request is made. Redirects are not followed. A peer's `AuthorityExpired` or `PolicyDecisionUnavailable` is reported as `RemoteUnavailable`, and an unreadable acknowledgement becomes a typed error.
+- With several peers, give each a token of its own: the `CredentialProvider` gets the peer's origin as `audience`.
+- The sample host does all this with `AGENTROPY_A2A_PEERS=https://agents.example.com=<token>`; its policy then also needs `communication:delegate`.
 - Discovery uses agent cards, not a registry protocol of Agentropy's own. Configure `AgentDirectoryFederation({ peers: [{ id, cardUrl, tenants, allowedOrigins? }] })`. Only configured `https` card URLs are fetched, each peer is visible to its listed tenants only, and cards are untrusted data (size and field limits apply).
 - `discover(query, caller)` runs the same `definition:discover` policy check as local discovery and fails closed. Each result has a `target.remote` you pass to `delegate`.
 - Cards are cached and refreshed every 5 minutes. A failed fetch keeps the last good card, marked stale, for up to 24 hours.
 
 ## Push notifications
 
-Push configs are stored durably with their secrets sealed (`A2ASecretSealer`), resumed on start and released on delete. A webhook attempt aborts after `push.timeoutMs`, and redirects are not followed. With several servers resuming push, a webhook can see an update twice, so receivers must be idempotent.
+**Receiving them from a peer.** Without push, a remote result is found by polling, within 30 s. Pass `push: { publicUrl, secret }` to `A2ACommunicationProvider` and mount `createA2APushReceiver({ secret, refresh: (id) => app.refreshRemote(id) })` on the host. A notification only makes the runtime ask the peer for that task; its body is never used. The sample host does it with `AGENTROPY_A2A_PUSH_SECRET` (at least 32 bytes) and `AGENTROPY_PUBLIC_URL`.
+
+**Sending them to callers** (`createA2AServer(target, { push })`; the sample host does not). Push configs are stored durably with their secrets sealed (`A2ASecretSealer`), resumed on start and released on delete. A webhook attempt aborts after `push.timeoutMs`, and redirects are not followed. With several servers resuming push, a webhook can see an update twice, so receivers must be idempotent.
 
 ## Not implemented
 
-Push-config paging and message history. `ListTasks`, task continuation through `message.taskId` (it answers a pending human action) and A2A 1.0 file and data parts are implemented.
+Agent-side messages in the message history. `ListTasks`, message history (the `history` option), paging of push configs, task continuation through `message.taskId` (it answers a pending human action) and A2A 1.0 file and data parts are implemented.
 
 ## Test it
 

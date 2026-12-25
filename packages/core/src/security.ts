@@ -36,6 +36,15 @@ export interface AuditIntentWriter {
 export interface CredentialProvider {
   resolve(
     ref: string,
-    ctx: { tenantId: string; principal: TrustedPrincipal; purpose: string },
+    ctx: {
+      tenantId: string;
+      principal: TrustedPrincipal;
+      purpose: string;
+      /**
+       * The origin the credential will be sent to (`https://peer.example`), when one provider calls several. Give each
+       * its own, so that no receiver can use another one's credential.
+       */
+      audience?: string;
+    },
   ): Promise<unknown>;
 }

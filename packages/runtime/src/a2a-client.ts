@@ -85,7 +85,10 @@ export interface A2AProviderOptions {
   /** Largest reply body read from a peer (default 4 MiB); a larger one is `RemoteUnavailable` (TASK-068). */
   maxResponseBytes?: number;
   fetch?: FetchLike;
-  /** Credential for this runtime's identity at the peer (resolved per call, sent as a Bearer token). */
+  /**
+   * Credential for this runtime's identity at the peer, resolved per call and sent as a Bearer token. The provider gets
+   * the peer's origin as `audience`: with several peers, give each a token of its own.
+   */
   credentialRef?: string;
   credentials?: CredentialProvider;
   now?: () => string;
@@ -271,6 +274,7 @@ export class A2ACommunicationProvider implements AgentCommunicationProvider {
         tenantId: ctx.caller.tenantId,
         principal: ctx.caller,
         purpose: 'a2a',
+        audience: url.origin,
       })) as { token?: string };
       if (!cred?.token)
         throw new AgentropyError(
