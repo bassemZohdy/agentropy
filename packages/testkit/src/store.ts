@@ -431,6 +431,45 @@ export function defineStoreConformance(
       },
     );
 
+    t.it(
+      'a transaction of 2,000 writes commits as a whole, in the order of its calls, or not at all',
+      async () => {
+        const s = await o.create();
+        const n = 2_000; // more than one statement of a SQL adapter can take
+        const ids = Array.from({ length: n }, (_, i) => `t${i}`);
+        const fill = (count: number, last: string) =>
+          s.transaction(async (tx) => {
+            const docs = [];
+            for (const id of ids.slice(0, count))
+              docs.push(await tx.insert('tasks', id, { status: 'created' }));
+            await tx.insert('outbox', last, { published: 0 });
+            return docs;
+          });
+        await s.transaction((tx) =>
+          tx.insert('outbox', 'taken', { published: 0 }),
+        );
+        t.expect(await code(fill(300, 'taken'))).toBe('StaleRevision');
+        t.expect(await s.transaction((tx) => tx.find('tasks', {}))).toEqual([]);
+
+        const docs = await fill(n, 'free');
+        const stored = await s.transaction(async (tx) => {
+          const rows = await tx.find<{ status: string }>('tasks', {});
+          for (const d of rows)
+            await tx.update('tasks', d.id, d.revision, { status: 'running' });
+          return rows;
+        });
+        t.expect(stored.map((d) => d.id)).toEqual(ids);
+        t.expect(docs.map((d) => d.seq)).toEqual(stored.map((d) => d.seq));
+        const after = await s.transaction((tx) =>
+          tx.find('tasks', { where: { status: 'running' } }),
+        );
+        t.expect(after.map((d) => [d.id, d.revision, d.seq])).toEqual(
+          stored.map((d) => [d.id, 2, d.seq]),
+        );
+        await s.close();
+      },
+    );
+
     t.it('non-scalar indexed fields are rejected', async () => {
       const s = await o.create();
       t.expect(

@@ -15,7 +15,8 @@
  *   has a provisional seq above every committed one; the document `insert` returned carries the final seq once
  *   the transaction has committed;
  * - writes are buffered (FEAT-032.2, option `batchWrites`): inserts, and updates of rows the transaction has read
- *   or written, are sent together in one statement before the next read that could see them or at commit; at
+ *   or written, are sent together in one statement before the next read that could see them, when there are 250 of
+ *   them (FIX-112), or at commit; at
  *   commit that statement also draws the seq block when only inserts are buffered. A taken ID or a stale revision
  *   then fails the transaction at that point rather than at the call. An acceptance takes 10 round trips (was 17);
  * - a statement that failed decides its transaction (FIX-093, FIX-094): PostgreSQL has ended it, so a conflict is retried
@@ -91,6 +92,13 @@ interface TxState {
   known: Map<string, { revision: number; seq: number }>;
 }
 
+/**
+ * Writes that are buffered at most: with more, they are sent and buffering starts again (FIX-112). A statement has a
+ * column of its result for each write, and PostgreSQL takes at most 1,664 columns. It also gets slower per write the more
+ * it has: 5,000 inserts take 0.7 s in statements of 250, and 1.4 s in statements of 1,500.
+ */
+const MAX_BUFFERED = 250;
+
 const keyOf = (c: CollectionName, id: string) => `${c}\u0000${id}`;
 
 /**
@@ -145,7 +153,7 @@ export interface PostgresStoreOptions {
   preferIndexScans?: boolean;
   /**
    * Buffer inserts, and updates of rows the transaction has already read, and send them in one statement before
-   * the next read that could see them or at commit (FEAT-032.2). A taken ID or a stale revision then fails at that
+   * the next read that could see them, when there are 250 of them, or at commit (FEAT-032.2). A taken ID or a stale revision then fails at that
    * point instead of at the call; the transaction fails either way. Default true.
    */
   batchWrites?: boolean;
@@ -912,8 +920,9 @@ export class PostgresStore implements Store {
       ).rows[0];
       return r ? seen(c, toDoc<T>(r)) : undefined;
     };
-    const sendUnlessBatched = async () => {
-      if (!batch) await this.flush(db, st, false);
+    const sendIfDue = async () => {
+      if (!batch || st.pending.size >= MAX_BUFFERED)
+        await this.flush(db, st, false);
     };
     const split = (v: IndexValue): [number | null, string | null] =>
       v === null ? [null, null] : typeof v === 'number' ? [v, null] : [null, v];
@@ -968,7 +977,7 @@ export class PostgresStore implements Store {
             ...write.row,
             row,
           });
-          await sendUnlessBatched();
+          await sendIfDue();
           return doc;
         });
       },
@@ -1007,7 +1016,7 @@ export class PostgresStore implements Store {
               value: write.copy,
             };
             row?.docs.push(doc);
-            await sendUnlessBatched();
+            await sendIfDue();
             return doc;
           }
           const sets = ['revision', 'value', ...write.row.cols].map(
