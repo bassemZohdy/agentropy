@@ -19,5 +19,10 @@
       ]
     }
   },
-  "include": ["packages/*/test/**/*.ts", "vitest.config.ts", "vitest.setup.ts"]
+  "include": [
+    "packages/*/test/**/*.ts",
+    "vitest.config.ts",
+    "vitest.setup.ts",
+    "vitest.global.ts"
+  ]
 }

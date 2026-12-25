@@ -28,9 +28,6 @@ const fail = (m) => problems.push(m);
 
 // Runs in the consumer project against the installed tarballs only.
 const SMOKE = `
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { AgentropyError } from '@agentropy/core';
 import { createLocalApp, createA2AServer } from '@agentropy/runtime';
 import { SqliteStore } from '@agentropy/store-sqlite';
@@ -43,7 +40,7 @@ for (const x of [AgentropyError, createA2AServer, PostgresStore, ConductorWorkfl
 
 const pdp = { decide: async (r) => r.principal.tenantId === r.resource.tenantId
   ? { effect: 'allow', policyVersion: 'smoke' } : { effect: 'deny', reason: 'tenant' } };
-const store = new SqliteStore({ path: join(mkdtempSync(join(tmpdir(), 'agentropy-smoke-')), 'app.db') });
+const store = new SqliteStore({ path: 'app.db' });
 const app = createLocalApp({ store, pdp });
 app.define({
   id: 'echo', version: '1.0.0', displayName: 'echo',
