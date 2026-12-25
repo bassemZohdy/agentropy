@@ -5,11 +5,18 @@ import {
   type AgentDefinition,
   type TrustedPrincipal,
 } from '@agentropy/core';
-import { createLocalApp } from '@agentropy/runtime';
+import {
+  a2aPushToken,
+  createA2AHttpHandler,
+  createA2AServer,
+  createLocalApp,
+  localAppTarget,
+} from '@agentropy/runtime';
 import { SqliteStore } from '@agentropy/store-sqlite';
 import {
   createServer,
   get,
+  request,
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http';
@@ -23,6 +30,7 @@ import { allowNetwork } from '@agentropy/testkit';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AllowListPolicy,
+  a2aPeers,
   a2aEndpoint,
   bearerTokens,
   defineAgents,
@@ -640,6 +648,288 @@ describe('container host (M3-08)', () => {
     } finally {
       error.mockRestore();
     }
+  });
+});
+
+/** What the provider needs of `fetch`, over a plain socket: the offline guard keeps the global one blocked. */
+const httpFetch: NonNullable<Parameters<typeof a2aPeers>[2]> = (url, init) =>
+  new Promise((done, fail) => {
+    const req = request(
+      url,
+      { method: init.method, headers: init.headers },
+      (res) => {
+        let text = '';
+        res.setEncoding('utf8').on('data', (c: string) => (text += c));
+        res.on('end', () =>
+          done({
+            status: res.statusCode ?? 0,
+            json: async () => JSON.parse(text) as unknown,
+          }),
+        );
+      },
+    );
+    req.on('error', fail);
+    req.end(init.body);
+  });
+
+describe('A2A peers of the host (FEAT-111)', () => {
+  const SECRET = 'a-shared-secret-of-at-least-32-bytes';
+  const ok = {
+    AGENTROPY_A2A_PEERS: 'https://b.example=t1, https://c.example:8443/=t=2',
+    AGENTROPY_A2A_PUSH_SECRET: SECRET,
+    AGENTROPY_PUBLIC_URL: 'https://a.example',
+  };
+  const pdp = new AllowListPolicy('');
+
+  it('is off without peers, and refuses settings that are not valid without repeating them', async () => {
+    expect(a2aPeers({}, pdp)).toBeUndefined();
+    expect(a2aPeers({ AGENTROPY_A2A_PEERS: ' , ' }, pdp)).toBeUndefined();
+    expect(a2aPeers(ok, pdp)?.receiver).toBeDefined();
+    expect(
+      a2aPeers({ AGENTROPY_A2A_PEERS: ok.AGENTROPY_A2A_PEERS }, pdp)?.receiver,
+    ).toBeUndefined();
+    const bad: Record<string, string | undefined>[] = [
+      ...[
+        'https://b.example', // no token
+        'https://b.example=',
+        'https://b.example=hush hush',
+        'b.example=hush',
+        'ftp://b.example=hush',
+        'https://b.example/a2a=hush',
+        'https://u:p@b.example=hush',
+        'https://b.example?x=hush',
+        'https://b.example=hush,https://B.example:443=hush2',
+        '=hush',
+      ].map((peers) => ({ ...ok, AGENTROPY_A2A_PEERS: peers })),
+      { ...ok, AGENTROPY_A2A_PEERS: undefined },
+      { ...ok, AGENTROPY_PUBLIC_URL: undefined },
+      { ...ok, AGENTROPY_PUBLIC_URL: 'a.example' },
+      { ...ok, AGENTROPY_A2A_PUSH_SECRET: 'hush' },
+    ];
+    for (const env of bad) {
+      let refused: unknown;
+      try {
+        a2aPeers(env, pdp);
+      } catch (err) {
+        refused = err;
+      }
+      expect(refused, JSON.stringify(env)).toMatchObject({
+        code: 'InvalidConfiguration',
+      });
+      expect(String(refused)).not.toContain('hush');
+      // Checked with the other settings, before a store is opened.
+      await expect(
+        main({ ...env, AGENTROPY_DB: '/nonexistent/x.db' }),
+      ).rejects.toMatchObject({ code: 'InvalidConfiguration' });
+    }
+  });
+
+  it('gives each peer its own token, and calls no other origin', async () => {
+    const calls: [string, string | undefined][] = [];
+    const caller: TrustedPrincipal = { id: 'u', type: 'user', tenantId: 't' };
+    const ask = async (
+      endpoint: string,
+      allow = 'communication:delegate',
+    ): Promise<string> => {
+      const { router } = a2aPeers(
+        { AGENTROPY_A2A_PEERS: ok.AGENTROPY_A2A_PEERS },
+        new AllowListPolicy(allow),
+        async (url, init) => {
+          calls.push([url, init.headers.authorization]);
+          return { status: 500, json: async () => ({}) };
+        },
+      )!.communication;
+      const target = { definitionId: 'x', tenantId: 't', endpoint };
+      const ctx = { caller, correlationId: 'c' };
+      try {
+        const route = await router.selectRoute(target, 'delegate', ctx);
+        await router
+          .provider(route)
+          .getTask({ localTaskId: 'a2a:r', route, remoteTaskId: 'r' }, ctx);
+        return 'answered';
+      } catch (err) {
+        return (err as { code: string }).code;
+      }
+    };
+    expect(await ask('https://b.example/a2a')).toBe('RemoteUnavailable');
+    expect(await ask('https://c.example:8443/a2a')).toBe('RemoteUnavailable');
+    for (const other of [
+      'http://b.example/a2a', // listed with https
+      'https://b.example:444/a2a',
+      'https://evil.example/a2a',
+    ])
+      expect(await ask(other)).toBe('PermissionDenied');
+    // The policy decides about a peer that is listed, too.
+    expect(await ask('https://b.example/a2a', '')).toBe('PermissionDenied');
+    expect(calls).toEqual([
+      ['https://b.example/a2a', 'Bearer t1'],
+      ['https://c.example:8443/a2a', 'Bearer t=2'],
+    ]);
+  });
+
+  it('a push notification of the peer brings the result of a delegated task, over HTTP', async () => {
+    const open = async (
+      serve: (req: IncomingMessage, res: ServerResponse) => unknown,
+    ) => {
+      const server = createServer((req, res) => void serve(req, res));
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      const { port } = server.address() as AddressInfo;
+      const block = allowNetwork([`127.0.0.1:${port}`]);
+      return {
+        url: `http://127.0.0.1:${port}`,
+        close: () => {
+          block();
+          server.closeAllConnections();
+          server.close();
+        },
+      };
+    };
+    const store = () =>
+      new SqliteStore({
+        path: join(mkdtempSync(join(tmpdir(), 'host-peers-')), 'a.db'),
+      });
+    const actions =
+      'agent:create,agent:share,delegation:delegate,task:dispatch,task:read,capability:notification:use';
+
+    // The peer: it serves the echo agent, and sends push notifications.
+    const peer = createLocalApp({
+      store: store(),
+      pdp: new AllowListPolicy(actions),
+      profiles: BUILTIN_PROFILES,
+    });
+    defineAgents(peer);
+    const owner: TrustedPrincipal = {
+      id: 'host',
+      type: 'service',
+      tenantId: 'p',
+    };
+    const inst = await peer.createInstance(
+      {
+        definition: { id: 'echo', version: '1.0.0' },
+        ownerId: owner.id,
+        idempotencyKey: 'echo',
+      },
+      owner,
+    );
+    await peer.shareInstance(inst.id, ['a'], owner);
+    const pushed: string[] = [];
+    const peerServer = createA2AServer(localAppTarget(peer), {
+      instanceId: inst.id,
+      push: {
+        allowUrl: () => true,
+        allowHttp: true,
+        fetch: async (url, init) => {
+          pushed.push(new URL(url).pathname);
+          const { status } = await httpFetch(url, init);
+          return { status };
+        },
+      },
+    });
+    const peerHttp = createA2AHttpHandler(peerServer, {
+      authenticate: bearerTokens('peer-token=a', 'p'),
+    });
+    const b = await open((req, res) => peerHttp.handle(req, res));
+
+    // This host: its listener is there before the app, because the peers need its address.
+    const host: { listener?: ReturnType<typeof hostRequestListener> } = {};
+    const a = await open((req, res) => host.listener!(req, res));
+    const hostPdp = new AllowListPolicy(`${actions},communication:delegate`);
+    const link = a2aPeers(
+      {
+        AGENTROPY_A2A_PEERS: `${b.url}=peer-token`,
+        AGENTROPY_A2A_PUSH_SECRET: SECRET,
+        AGENTROPY_PUBLIC_URL: a.url,
+      },
+      hostPdp,
+      httpFetch,
+    )!;
+    const app = createLocalApp({
+      store: store(),
+      pdp: hostPdp,
+      profiles: BUILTIN_PROFILES,
+      // The next poll is an hour away: only a notification can bring the result.
+      communication: {
+        ...link.communication,
+        sync: { minMs: 3_600_000, maxMs: 3_600_000 },
+      },
+    });
+    const state = { shuttingDown: false };
+    const receiver = link.receiver!(app, state);
+    host.listener = hostRequestListener(
+      undefined,
+      healthHandler(app, state),
+      receiver,
+    );
+    try {
+      const user: TrustedPrincipal = { id: 'u', type: 'user', tenantId: 't' };
+      const task = await app.delegate(
+        {
+          target: {
+            remote: { endpoint: `${b.url}/a2a`, definitionId: 'echo' },
+          },
+          input: { hello: 'peer' },
+          idempotencyKey: 'k',
+          correlationId: 'k',
+        },
+        user,
+      );
+      expect((await app.getTask(task.taskId, user)).status).toBe('created');
+      await peer.runUntilIdle();
+      await peerServer.pushIdle();
+      await receiver.idle();
+      expect(pushed).toContain(`/a2a/push/${encodeURIComponent(task.taskId)}`);
+      expect(await app.getResult(task.taskId, user)).toEqual({ hello: 'peer' });
+
+      // A notification without the task's token is refused; the health endpoints are still there.
+      const send = async (method: string, path: string) =>
+        (
+          await httpFetch(`${a.url}${path}`, {
+            method,
+            headers: { 'x-a2a-notification-token': 'wrong' },
+            body: '',
+            redirect: 'manual',
+          })
+        ).status;
+      expect(
+        await send('POST', `/a2a/push/${encodeURIComponent(task.taskId)}`),
+      ).toBe(401);
+      expect(await send('GET', '/readyz')).toBe(200);
+    } finally {
+      a.close();
+      b.close();
+      await app.store.close();
+      await peer.store.close();
+    }
+  });
+
+  it('a refresh that fails is logged by its code, and the notification is still answered', async () => {
+    const app = createLocalApp({
+      store: new SqliteStore({ path: ':memory:' }),
+      pdp,
+      profiles: BUILTIN_PROFILES,
+    }); // no router: refreshing fails
+    const state = { shuttingDown: false };
+    const receiver = a2aPeers(ok, pdp)!.receiver!(app, state);
+    const logged: string[] = [];
+    const error = vi.spyOn(console, 'error').mockImplementation((line) => {
+      logged.push(String(line));
+    });
+    try {
+      expect(
+        await receiver.notify('a2a:1', a2aPushToken(SECRET, 'a2a:1')),
+      ).toBe(202);
+      await receiver.idle();
+      // Nothing is asked, or logged, while the host shuts down.
+      state.shuttingDown = true;
+      await receiver.notify('a2a:2', a2aPushToken(SECRET, 'a2a:2'));
+      await receiver.idle();
+    } finally {
+      error.mockRestore();
+      await app.store.close();
+    }
+    expect(logged.map((l) => JSON.parse(l) as unknown)).toEqual([
+      { level: 'error', event: 'a2a.push', code: 'NoCompatibleRoute' },
+    ]);
   });
 });
 

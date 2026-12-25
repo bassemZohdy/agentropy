@@ -1,5 +1,5 @@
 # Default deny for the runtime pod: no inbound traffic (it serves only kubelet probes) and outbound DNS only.
-# Add egress rules for the PostgreSQL server, policy point, model and tool endpoints the deployment uses.
+# Add egress rules for the PostgreSQL server, policy point, A2A peers, model and tool endpoints the deployment uses.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

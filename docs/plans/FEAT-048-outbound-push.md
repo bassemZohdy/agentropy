@@ -26,7 +26,7 @@ The receiver does **not** read the payload of a notification. A valid notificati
    - calls `refresh(localTaskId)` at most once per `minIntervalMs` (default 1 s) per task, in memory; faster notifications are coalesced and still answered `202`;
    - answers `202` to any authentic token once the refresh is scheduled or coalesced (a missing projection is no different to the peer, and the token already proves the task existed), `405` for other methods. *Revised during FEAT-048.3: the first plan had a `404` for a missing projection.*
 5. **Refresh.** `RemoteDelegationService.refresh(localTaskId)` asks the provider for that projection now and applies the answer; a terminal projection is left alone. `LocalApp.refreshRemote(localTaskId)` exposes it to trusted host code only (the host calls it after the receiver authenticated the notification); it is not an `AgentService` operation and takes no principal.
-6. **Host.** *Revised during FEAT-048.3:* the example host does not mount the receiver. A deployment mounts it next to `createA2AHttpHandler` and passes `(id) => app.refreshRemote(id)`; the contract says so.
+6. **Host.** *Revised during FEAT-048.3:* the example host does not mount the receiver. A deployment mounts it next to `createA2AHttpHandler` and passes `(id) => app.refreshRemote(id)`; the contract says so. *Since FEAT-111 the example host mounts it, with `AGENTROPY_A2A_PUSH_SECRET`.*
 
 ## Threat model (rows added with FEAT-048.3)
 

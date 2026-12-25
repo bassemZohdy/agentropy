@@ -118,12 +118,13 @@ function runtimeA(
 ) {
   const wire: string[] = [];
   const fetched: { url: string; redirect?: string }[] = [];
-  const lookups = { credentials: 0 };
+  const lookups = { credentials: 0, audience: undefined as string | undefined };
   const a2a = new A2ACommunicationProvider({
     credentialRef: 'peer-b',
     credentials: {
-      resolve: async () => {
+      resolve: async (_ref, c) => {
         lookups.credentials++;
+        lookups.audience = c.audience;
         return { token: 'tok-a' };
       },
     },
@@ -771,6 +772,7 @@ describe('the endpoints the A2A provider may call (FIX-054)', () => {
     await r.a.delegate(remote(ENDPOINT), alice);
     expect(r.fetched[0]).toEqual({ url: ENDPOINT, redirect: 'manual' });
     expect(r.lookups.credentials).toBeGreaterThan(0);
+    expect(r.lookups.audience).toBe(new URL(ENDPOINT).origin); // FEAT-111
     let redirect = false;
     const moved = runtimeA(server, {
       reply: () => (redirect ? { status: 302 } : undefined),

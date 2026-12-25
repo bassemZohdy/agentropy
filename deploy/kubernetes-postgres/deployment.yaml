@@ -52,6 +52,21 @@ spec:
                   name: agentropy-a2a
                   key: tokens
                   optional: true
+            # Peers the agents may call (key `peers`, `origin=token` entries) and the secret that turns on their push
+            # notifications (key `pushSecret`, with `publicUrl` in the ConfigMap). They need egress to the peers, and
+            # ingress from them (networkpolicy-a2a.yaml).
+            - name: AGENTROPY_A2A_PEERS
+              valueFrom:
+                secretKeyRef:
+                  name: agentropy-a2a
+                  key: peers
+                  optional: true
+            - name: AGENTROPY_A2A_PUSH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agentropy-a2a
+                  key: pushSecret
+                  optional: true
             - name: AGENTROPY_TENANT
               valueFrom:
                 configMapKeyRef:
