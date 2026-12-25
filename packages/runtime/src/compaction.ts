@@ -8,13 +8,15 @@
  *   subscriptions and mailbox, effects journal, checkpoint, usage, human actions, executions, push configs and
  *   idempotency record. The task row itself stays (it is what `getTask` answers from) and is marked
  *   `compactedAt`, so later runs skip it.
- * - Terminal remote task projections last observed before the window, and inbox entries resolved or acknowledged
- *   before it.
+ * - Terminal remote task projections last observed before the window, unless the task that delegated them is still at
+ *   work, and inbox entries resolved or acknowledged before the window.
  *
  * Work is done in short transactions (a batch of tasks each), never one transaction for the whole store.
  */
 import {
   AgentropyError,
+  isTerminal,
+  TASK_MACHINE,
   type CollectionName,
   type FindOptions,
   type StoreTx,
@@ -186,11 +188,17 @@ export async function compactStore(
       { where: { status }, range: { field: 'observedAt', lte: cutoff } },
       async (tx, rows) => {
         let n = 0;
-        for (const r of rows)
-          if (r.value.observedAt < cutoff) {
-            await tx.remove('remoteTasks', r.id, r.revision);
-            n++;
-          }
+        for (const r of rows) {
+          const { observedAt, parentTaskId } = r.value;
+          if (observedAt >= cutoff) continue;
+          // The parent has nothing else to tell it how this child has ended, and may be waiting for others (FIX-108).
+          const parent =
+            parentTaskId && (await tx.get<TaskRecord>('tasks', parentTaskId));
+          if (parent && !isTerminal(TASK_MACHINE, parent.value.status))
+            continue;
+          await tx.remove('remoteTasks', r.id, r.revision);
+          n++;
+        }
         return { remoteTasks: n };
       },
     );

@@ -53,7 +53,7 @@ Trace from user request through delegation, agent instance, task, attempts, prov
 | `outbox`, `wakeups`, `subscriptions`, `mailbox`, `effects` (with the outputs of tools that have an effect), `checkpoints`, `usage`, `humanActions`, `executions`, `pushConfigs`, `a2aHistory`, `idempotency` (delegation records) | while the task is live | rows of tasks that ended before the window (outbox: published rows only) |
 | `memories` (agent memory, FEAT-045) | until the entry's TTL ends, or forever when it has none | entries past their expiry, whatever the window (`CompactionResult.memories`) |
 | `mailbox` (consumed), `inboundEvents` | inside the window | consumed rows; dedupe records older than the window (duplicate events are only detected inside it) |
-| `remoteTasks` | while non-terminal | terminal projections last observed before the window |
+| `remoteTasks` | while non-terminal, and until the task that delegated them has ended (FIX-108) | other terminal projections last observed before the window |
 | `inbox` | until resolved or acknowledged | entries resolved or acknowledged before the window, including open entries written before the indexed `pending` field existed (FIX-083) |
 | `instances`, instance idempotency records, `sessions`, `leases`, `gates`, `policyInvalidations`, `auditPolicies`, `auditHolds` | configuration and control state | pruned by their own owners (gates on task end; invalidations after 10 min) |
 

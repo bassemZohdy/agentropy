@@ -1265,3 +1265,118 @@ describe('remote steps repeated by a retried attempt (FIX-101)', () => {
     },
   );
 });
+
+describe('compaction and the children of a parent that is at work', () => {
+  const DAY = 86_400_000;
+  /** Delegates to the peer and to an agent here that takes a month, and asks for both once more when they are done. */
+  const patient: Agent = {
+    handle: async (inv, ctx) => {
+      const delegate = async (target: object, stepKey: string) =>
+        (
+          await ctx.capabilities.invoke<unknown, { taskId: string }>(
+            'delegation',
+            'delegate',
+            { target, input: { doc: 'q3' } },
+            { stepKey },
+          )
+        ).taskId;
+      const taskIds = [
+        await delegate(
+          { remote: { endpoint: ENDPOINT, definitionId: 'summarizer' } },
+          'peer',
+        ),
+        await delegate({ definition: { id: 'quick', version: '1.0.0' } }, 'q'),
+        await delegate({ definition: { id: 'slow', version: '1.0.0' } }, 's'),
+      ];
+      return inv.wakeReason?.kind === 'child-tasks'
+        ? {
+            kind: 'completed',
+            output: {
+              taskIds,
+              outputs: inv.wakeReason.children.map((c) => c.output),
+            },
+          }
+        : {
+            kind: 'waiting',
+            wakeup: { anyOf: [{ kind: 'child-tasks', taskIds, mode: 'all' }] },
+            checkpoint: null,
+          };
+    },
+  };
+
+  it('a remote child that has ended stays until the parent has (FIX-108), and a step gives its child all the same (FIX-101)', async () => {
+    const { b, server } = await runtimeB();
+    const clock = new FakeClock('2026-12-25T00:00:00.000Z');
+    const { a, wire } = runtimeA(server, { clock });
+    a.define(
+      def('patient', {
+        capabilities: [{ id: 'delegation', versionRange: '^1.0.0' }],
+      }),
+      patient,
+    );
+    a.define(def('quick'), {
+      handle: async () => ({ kind: 'completed', output: 'quick' }),
+    });
+    a.define(def('slow'), {
+      handle: async (inv) =>
+        inv.activation === 1
+          ? {
+              kind: 'waiting',
+              wakeup: {
+                anyOf: [
+                  {
+                    kind: 'timer',
+                    at: new Date(
+                      Date.parse(clock.iso()) + 30 * DAY,
+                    ).toISOString(),
+                  },
+                ],
+              },
+              checkpoint: null,
+            }
+          : { kind: 'completed', output: 'slow' },
+    });
+    const { taskId } = await a.delegate(
+      {
+        target: { definition: { id: 'patient', version: '1.0.0' } },
+        input: {},
+        idempotencyKey: 'k',
+        correlationId: 'c',
+      },
+      alice,
+    );
+    await a.runUntilIdle();
+    await b.runUntilIdle();
+    await a.runUntilIdle();
+    const [child] = await projections(a);
+    expect(child!.status).toBe('completed');
+
+    clock.advanceBy(10 * DAY);
+    expect(await a.compact(DAY, admin)).toMatchObject({
+      tasks: 1, // the quick one, with the record of its delegation
+      idempotency: 1,
+      remoteTasks: 0,
+    });
+    clock.advanceBy(20 * DAY);
+    await a.runUntilIdle();
+    const out = (await a.getResult(taskId, alice)) as {
+      taskIds: string[];
+      outputs: unknown[];
+    };
+    expect(out.outputs).toEqual([
+      { summary: 'summary of q3' },
+      'quick',
+      'slow',
+    ]);
+    expect(out.taskIds[0]).toBe(child!.taskId);
+    expect((await a.listTasks({}, admin)).tasks).toHaveLength(3);
+    expect(wire.filter((w) => w.includes('"SendMessage"'))).toHaveLength(1);
+
+    clock.advanceBy(2 * DAY);
+    expect(await a.compact(DAY, admin)).toMatchObject({
+      tasks: 2,
+      remoteTasks: 1,
+    });
+    expect(await projections(a)).toEqual([]);
+  });
+});
