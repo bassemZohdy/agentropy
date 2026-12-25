@@ -366,6 +366,7 @@ An attempt that fails, crashes or loses its lease is followed by another one (T6
 - A step that is asked for again while it is still under way is made once: the second call waits for the first (revision 18).
 - `delegation.cancel` records nothing. Its answer is the child, also when that had been cancelled before, or was asked to stop and has ended since (revision 18; a repeated cancel used to fail `InvalidState`).
 - `progress.report` is not recorded: a retried attempt reports again. Its optional `stepKey` goes into the event's `data`, for consumers that want to recognize a repetition.
+- `memory.remember` and `memory.forget` are not recorded either: they act at every call, and a repetition leaves the memory as the first one did ([Capability v1](capability-v1.md#memory-provider-feat-045)).
 - `stepKey` must be deterministic from task input + checkpoint (e.g. `"notify:threshold-crossed:2026-11-04"`), never a random value or timestamp of the current run.
 - Child delegations use the same mechanism, so a re-run coordinator does not spawn duplicate children. For agent callers the deduplication key below is the derived key.
 

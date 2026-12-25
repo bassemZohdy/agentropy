@@ -465,6 +465,11 @@ const operations: Record<
     before: (call) => call('remember', { key: 'k', text: 'v' }),
     call: (call) => call('recall', {}),
   },
+  'memory.forget': {
+    before: (call) => call('remember', { key: 'k', text: 'v' }),
+    // How many entries it were is not certain when the answer was lost.
+    call: (call) => call('forget', { key: 'k' }).then(() => undefined),
+  },
   'workflow.start': {
     call: (call) => call('start', { workflow: 'w' }, 'w'),
   },
