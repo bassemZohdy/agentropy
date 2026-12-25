@@ -15,6 +15,7 @@ import {
   PostgresStore,
   type PgClient,
 } from '../../store-postgres/src/index.js';
+import { harness } from '../../runtime/test/harness.js';
 import { FakeClock, FakePolicy } from '../src/index.js';
 
 const alice: TrustedPrincipal = { id: 'alice', type: 'user', tenantId: 't-1' };
@@ -116,6 +117,48 @@ describe('runtime on PostgreSQL (M3-07)', () => {
     await delegate('measured');
     expect(sent).toBeLessThanOrEqual(12);
     await db.close();
+  });
+
+  it('a briefing whose answer was lost shows the same entries when the call is made again (FIX-102, FIX-106)', async () => {
+    const h = harness({
+      store: new PostgresStore({ client: new PGlite(), ownsConnection: true }),
+      builtin: true,
+    });
+    h.define(
+      'monitor',
+      {
+        handle: async (_inv, ctx) => {
+          for (const title of ['one', 'two'])
+            await ctx.capabilities.invoke(
+              'notification',
+              'notify',
+              { severity: 'high', title, body: title },
+              { stepKey: title },
+            );
+          return { kind: 'completed', output: null };
+        },
+      },
+      { capabilities: [{ id: 'notification', versionRange: '^1.0.0' }] },
+    );
+    const shown: string[][] = [];
+    h.define('turn', {
+      handle: async ({ taskId, executionId }) => {
+        for (const callId of ['first', 'first', 'second'])
+          shown.push(
+            (
+              await h.inbox.briefing(alice, 10, { taskId, executionId, callId })
+            ).entries.map((e) => e.title),
+          );
+        return { kind: 'completed', output: null };
+      },
+    });
+    for (const id of ['monitor', 'turn']) {
+      const { taskId } = await h.delegate((await h.instance(id)).id, {}, id);
+      await h.runtime.runUntilIdle();
+      expect((await h.tasks.getTask(taskId, alice)).status).toBe('completed');
+    }
+    expect(shown).toEqual([['one', 'two'], ['one', 'two'], []]);
+    await h.store.close();
   });
 
   it('runs, checkpoints, survives a restart and completes on the timer', async () => {

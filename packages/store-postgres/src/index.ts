@@ -33,6 +33,7 @@ import {
   indexValues,
   staleRevision,
   storeClosed,
+  transactionEnded,
   type CollectionName,
   type FindOptions,
   type IndexValue,
@@ -77,6 +78,12 @@ type Pending =
 
 /** Write-behind state of one transaction. */
 interface TxState {
+  /**
+   * Operations take turns, in the order of the calls, so that each finds what the ones before it have sent and buffered.
+   * Started together, one could otherwise clear a write that another had just buffered, or send one twice (FIX-106).
+   */
+  turn: AsyncMutex;
+  ended: boolean;
   inserted: Inserted[];
   rows: Map<string, Inserted>;
   pending: Map<string, Pending>;
@@ -280,7 +287,6 @@ class Connection implements PgClient {
   failure?: { error: AgentropyError; sqlstate?: string };
   /** The connection is gone, or in a state nobody knows: no further statement, and not back to the pool. */
   lost = false;
-  private last: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly client: PgClient,
@@ -289,17 +295,8 @@ class Connection implements PgClient {
     private readonly limitMs?: number,
   ) {}
 
-  /** Sends one statement at a time, also when a callback asks for several at once: the limit is one statement's. */
-  query<R>(text: string, params?: unknown[]): Promise<PgResult<R>> {
-    const result = this.last.then(() => this.send<R>(text, params));
-    this.last = result.catch(() => undefined);
-    return result;
-  }
-
-  private async send<R>(
-    text: string,
-    params?: unknown[],
-  ): Promise<PgResult<R>> {
+  /** Asked for one statement at a time, because the limit is one statement's. */
+  async query<R>(text: string, params?: unknown[]): Promise<PgResult<R>> {
     if (this.lost) throw this.failure!.error;
     try {
       return await answered(this.client.query<R>(text, params), this.limitMs);
@@ -809,25 +806,32 @@ export class PostgresStore implements Store {
     fn: (tx: StoreTx) => Promise<T>,
     queued: boolean,
   ): Promise<T> {
+    const st: TxState = {
+      turn: new AsyncMutex(),
+      ended: false,
+      inserted: [],
+      rows: new Map(),
+      pending: new Map(),
+      known: new Map(),
+    };
     try {
       await this.beginTransaction(db, queued);
-      const st: TxState = {
-        inserted: [],
-        rows: new Map(),
-        pending: new Map(),
-        known: new Map(),
-      };
       const result = await fn(this.tx(db, st));
-      // The callback carried on after an error. The server did not: it would answer COMMIT by rolling back.
-      if (db.failure) throw db.failure.error;
-      const first = await this.flush(db, st, true);
+      // An operation the callback has started belongs to the transaction, also if it was not awaited.
+      const first = await st.turn.run(async () => {
+        st.ended = true;
+        // The callback carried on after an error. The server did not: it would answer COMMIT by rolling back.
+        if (db.failure) throw db.failure.error;
+        return this.flush(db, st, true);
+      });
       await db.query('COMMIT');
       if (first !== undefined)
         for (const row of st.inserted)
           for (const doc of row.docs) doc.seq = first + row.k;
       return result;
     } catch (err) {
-      await db.rollback();
+      st.ended = true;
+      await st.turn.run(() => db.rollback());
       throw err;
     }
   }
@@ -844,11 +848,16 @@ export class PostgresStore implements Store {
 
   private tx(db: PgClient, st: TxState): StoreTx {
     const batch = this.o.batchWrites !== false;
+    const inTurn = <T>(operation: () => Promise<T>): Promise<T> =>
+      st.turn.run(async () => {
+        if (st.ended) throw transactionEnded();
+        return operation();
+      });
     const seen = <T>(c: CollectionName, d: StoredDocument<T>) => {
       st.known.set(keyOf(c, d.id), { revision: d.revision, seq: d.seq });
       return d;
     };
-    const get = async <T>(c: CollectionName, id: string) => {
+    const read = async <T>(c: CollectionName, id: string) => {
       if (st.pending.has(keyOf(c, id))) await this.flush(db, st, false);
       const r = (
         await db.query<Row>(
@@ -863,12 +872,17 @@ export class PostgresStore implements Store {
     };
     const split = (v: IndexValue): [number | null, string | null] =>
       v === null ? [null, null] : typeof v === 'number' ? [v, null] : [null, v];
-    const indexParams = (c: CollectionName, value: unknown) => {
+    /** What a write stores: the value as it is at the call, whenever its turn comes. */
+    const written = <T>(c: CollectionName, value: T) => {
       const idx = indexValues(c, value);
       const fields = Object.keys(idx);
       return {
-        cols: fields.flatMap((f) => [`"n_${f}"`, `"s_${f}"`]),
-        params: fields.flatMap((f) => split(idx[f]!)),
+        copy: structuredClone(value),
+        row: {
+          value: JSON.stringify(value),
+          cols: fields.flatMap((f) => [`"n_${f}"`, `"s_${f}"`]),
+          params: fields.flatMap((f) => split(idx[f]!)),
+        },
       };
     };
     const allowed = (c: CollectionName, field: string) => {
@@ -876,42 +890,42 @@ export class PostgresStore implements Store {
         throw new AgentropyError('Internal', `${c}.${field} is not indexed`);
     };
     return {
-      get,
+      get: <T>(c: CollectionName, id: string) => inTurn(() => read<T>(c, id)),
       insert: async <T>(c: CollectionName, id: string, value: T) => {
-        const { cols, params } = indexParams(c, value);
+        const write = written(c, value);
         const key = keyOf(c, id);
-        if (st.known.has(key) || st.pending.has(key))
-          throw staleRevision(c, id, 'exists');
-        // Buffered until the next read of this collection or the commit; the final seq is assigned at commit.
-        // Until then the row sorts after every committed row. A taken ID fails when the write is sent.
-        const row: Inserted = {
-          c,
-          id,
-          k: st.inserted.length,
-          sent: false,
-          docs: [],
-        };
-        const doc = {
-          id,
-          revision: 1,
-          seq: PROVISIONAL_SEQ + row.k,
-          value: structuredClone(value),
-        };
-        row.docs.push(doc);
-        st.inserted.push(row);
-        st.rows.set(key, row);
-        st.pending.set(key, {
-          kind: 'insert',
-          c,
-          id,
-          revision: 1,
-          value: JSON.stringify(value),
-          cols,
-          params,
-          row,
+        return inTurn(async () => {
+          if (st.known.has(key) || st.pending.has(key))
+            throw staleRevision(c, id, 'exists');
+          // Buffered until the next read of this collection or the commit; the final seq is assigned at commit.
+          // Until then the row sorts after every committed row. A taken ID fails when the write is sent.
+          const row: Inserted = {
+            c,
+            id,
+            k: st.inserted.length,
+            sent: false,
+            docs: [],
+          };
+          const doc = {
+            id,
+            revision: 1,
+            seq: PROVISIONAL_SEQ + row.k,
+            value: write.copy,
+          };
+          row.docs.push(doc);
+          st.inserted.push(row);
+          st.rows.set(key, row);
+          st.pending.set(key, {
+            kind: 'insert',
+            c,
+            id,
+            revision: 1,
+            ...write.row,
+            row,
+          });
+          await sendUnlessBatched();
+          return doc;
         });
-        await sendUnlessBatched();
-        return doc;
       },
       update: async <T>(
         c: CollectionName,
@@ -919,75 +933,74 @@ export class PostgresStore implements Store {
         expected: number,
         value: T,
       ) => {
-        const { cols, params } = indexParams(c, value);
+        const write = written(c, value);
         const key = keyOf(c, id);
-        const pending = st.pending.get(key);
-        const known = st.known.get(key);
-        if (pending || known) {
-          // A row this transaction has read or written: its revision and seq are known, so the write can wait.
-          const current = pending?.revision ?? known!.revision;
-          if (current !== expected)
-            throw staleRevision(c, id, 'revision', expected, current);
-          const write = {
-            revision: expected + 1,
-            value: JSON.stringify(value),
-            cols,
-            params,
-          };
-          if (pending) Object.assign(pending, write);
-          else
-            st.pending.set(key, {
-              kind: 'update',
-              c,
+        const revision = expected + 1;
+        return inTurn(async () => {
+          const pending = st.pending.get(key);
+          const known = st.known.get(key);
+          if (pending || known) {
+            // A row this transaction has read or written: its revision and seq are known, so the write can wait.
+            const current = pending?.revision ?? known!.revision;
+            if (current !== expected)
+              throw staleRevision(c, id, 'revision', expected, current);
+            if (pending) Object.assign(pending, { revision, ...write.row });
+            else
+              st.pending.set(key, {
+                kind: 'update',
+                c,
+                id,
+                expected,
+                revision,
+                ...write.row,
+              });
+            const row = st.rows.get(key);
+            const doc = {
               id,
-              expected,
-              ...write,
-            });
-          const row = st.rows.get(key);
-          const doc = {
+              revision,
+              seq: row ? PROVISIONAL_SEQ + row.k : known!.seq,
+              value: write.copy,
+            };
+            row?.docs.push(doc);
+            await sendUnlessBatched();
+            return doc;
+          }
+          const sets = ['revision', 'value', ...write.row.cols].map(
+            (col, i) => `${col} = $${i + 1}`,
+          );
+          const n = sets.length;
+          const res = await db.query<{ seq: string | number }>(
+            `UPDATE ${this.t(c)} SET ${sets.join(', ')} WHERE id = $${n + 1} AND revision = $${n + 2} RETURNING seq`,
+            [revision, write.row.value, ...write.row.params, id, expected],
+          );
+          if (res.rows.length !== 1) {
+            const cur = await read(c, id);
+            if (!cur) throw staleRevision(c, id, 'missing', expected);
+            throw staleRevision(c, id, 'revision', expected, cur.revision);
+          }
+          return seen(c, {
             id,
-            revision: expected + 1,
-            seq: row ? PROVISIONAL_SEQ + row.k : known!.seq,
-            value: structuredClone(value),
-          };
-          row?.docs.push(doc);
-          await sendUnlessBatched();
-          return doc;
-        }
-        const sets = ['revision', 'value', ...cols].map(
-          (col, i) => `${col} = $${i + 1}`,
-        );
-        const n = sets.length;
-        const res = await db.query<{ seq: string | number }>(
-          `UPDATE ${this.t(c)} SET ${sets.join(', ')} WHERE id = $${n + 1} AND revision = $${n + 2} RETURNING seq`,
-          [expected + 1, JSON.stringify(value), ...params, id, expected],
-        );
-        if (res.rows.length !== 1) {
-          const cur = await get(c, id);
-          if (!cur) throw staleRevision(c, id, 'missing', expected);
-          throw staleRevision(c, id, 'revision', expected, cur.revision);
-        }
-        return seen(c, {
-          id,
-          revision: expected + 1,
-          seq: Number(res.rows[0]!.seq),
-          value: structuredClone(value),
+            revision,
+            seq: Number(res.rows[0]!.seq),
+            value: write.copy,
+          });
         });
       },
-      remove: async (c, id, expected) => {
-        const key = keyOf(c, id);
-        if (st.pending.has(key)) await this.flush(db, st, false);
-        st.known.delete(key);
-        const res = await db.query(
-          `DELETE FROM ${this.t(c)} WHERE id = $1 AND revision = $2`,
-          [id, expected],
-        );
-        if (affected(res) !== 1) {
-          const cur = await get(c, id);
-          if (!cur) throw staleRevision(c, id, 'missing', expected);
-          throw staleRevision(c, id, 'revision', expected, cur.revision);
-        }
-      },
+      remove: (c, id, expected) =>
+        inTurn(async () => {
+          const key = keyOf(c, id);
+          if (st.pending.has(key)) await this.flush(db, st, false);
+          st.known.delete(key);
+          const res = await db.query(
+            `DELETE FROM ${this.t(c)} WHERE id = $1 AND revision = $2`,
+            [id, expected],
+          );
+          if (affected(res) !== 1) {
+            const cur = await read(c, id);
+            if (!cur) throw staleRevision(c, id, 'missing', expected);
+            throw staleRevision(c, id, 'revision', expected, cur.revision);
+          }
+        }),
       find: async <T, C extends CollectionName>(
         c: C,
         o: FindOptions<C> = {},
@@ -1028,9 +1041,6 @@ export class PostgresStore implements Store {
         }
         if (o.afterSeq !== undefined) clauses.push(`seq > ${p(o.afterSeq)}`);
         if (o.beforeSeq !== undefined) clauses.push(`seq < ${p(o.beforeSeq)}`);
-        // Read your own writes: buffered writes to this collection are sent first.
-        if ([...st.pending.values()].some((w) => w.c === c))
-          await this.flush(db, st, false);
         const by = String(o.orderBy ?? 'seq');
         if (by !== 'seq') allowed(c, by);
         const order = o.descending
@@ -1045,13 +1055,14 @@ export class PostgresStore implements Store {
           o.limit !== undefined
             ? `LIMIT ${Math.max(0, Math.floor(o.limit))}`
             : '';
-        const rows = (
-          await db.query<Row>(
-            `SELECT id, revision, seq, value FROM ${this.t(c)} ${where} ORDER BY ${order} ${limit}`,
-            params,
-          )
-        ).rows;
-        return rows.map((r) => seen(c, toDoc<T>(r)));
+        const sql = `SELECT id, revision, seq, value FROM ${this.t(c)} ${where} ORDER BY ${order} ${limit}`;
+        return inTurn(async () => {
+          // Read your own writes: buffered writes to this collection are sent first.
+          if ([...st.pending.values()].some((w) => w.c === c))
+            await this.flush(db, st, false);
+          const { rows } = await db.query<Row>(sql, params);
+          return rows.map((r) => seen(c, toDoc<T>(r)));
+        });
       },
     };
   }

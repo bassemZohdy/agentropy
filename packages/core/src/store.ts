@@ -146,6 +146,9 @@ export interface Store {
    * last tells them from another provider's failure: only then does the runtime also make a handler's call again
    * (FIX-103). A call of `tx` that meets such a failure throws it as well, and the transaction fails whatever `fn` makes
    * of it. An outage during the commit can hide that the commit succeeded.
+   *
+   * Operations that `fn` starts together take effect in the order of the calls. One that comes once `fn` has returned or
+   * thrown is refused with {@link transactionEnded}, as when the other branch of a `Promise.all` has failed (FIX-106).
    */
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>;
   close(): Promise<void>;
@@ -195,6 +198,16 @@ export const storeClosed = () =>
     details: { reason: 'closed' },
   });
 
+/**
+ * An operation that comes after the end of its transaction. Carried out, it would take effect on its own, or in whatever
+ * transaction runs by then.
+ */
+export const transactionEnded = () =>
+  new AgentropyError(
+    'Internal',
+    'The transaction has ended; its callback must await every operation',
+  );
+
 /** A FIFO async mutex: transactions on one store never interleave. */
 export class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
@@ -234,12 +247,15 @@ export class MemoryStore implements Store {
       // modified in place (a write replaces the object), so keeping the previous object is enough.
       const undo: (() => void)[] = [];
       const seq = this.seq;
+      const state = { ended: false };
       try {
-        return await fn(this.tx(undo));
+        return await fn(this.tx(undo, state));
       } catch (err) {
         for (let i = undo.length - 1; i >= 0; i--) undo[i]!();
         this.seq = seq;
         throw err;
+      } finally {
+        state.ended = true;
       }
     });
   }
@@ -254,12 +270,16 @@ export class MemoryStore implements Store {
     return m;
   }
 
-  private tx(undo: (() => void)[]): StoreTx {
+  private tx(undo: (() => void)[], state: { ended: boolean }): StoreTx {
+    const col = (c: CollectionName) => {
+      if (state.ended) throw transactionEnded();
+      return this.col(c);
+    };
     return {
       get: async <T>(c: CollectionName, id: string) =>
-        structuredClone(this.col(c).get(id)) as StoredDocument<T> | undefined,
+        structuredClone(col(c).get(id)) as StoredDocument<T> | undefined,
       insert: async <T>(c: CollectionName, id: string, value: T) => {
-        if (this.col(c).has(id)) throw staleRevision(c, id, 'exists');
+        if (col(c).has(id)) throw staleRevision(c, id, 'exists');
         indexValues(c, value);
         const doc: StoredDocument<T> = {
           id,
@@ -277,7 +297,7 @@ export class MemoryStore implements Store {
         expected: number,
         value: T,
       ) => {
-        const cur = this.col(c).get(id);
+        const cur = col(c).get(id);
         if (!cur) throw staleRevision(c, id, 'missing', expected);
         if (cur.revision !== expected)
           throw staleRevision(c, id, 'revision', expected, cur.revision);
@@ -293,7 +313,7 @@ export class MemoryStore implements Store {
         return structuredClone(doc);
       },
       remove: async (c: CollectionName, id: string, expected: number) => {
-        const cur = this.col(c).get(id);
+        const cur = col(c).get(id);
         if (!cur) throw staleRevision(c, id, 'missing', expected);
         if (cur.revision !== expected)
           throw staleRevision(c, id, 'revision', expected, cur.revision);
@@ -304,7 +324,7 @@ export class MemoryStore implements Store {
         c: C,
         o: FindOptions<C> = {},
       ) => {
-        let docs = [...this.col(c).values()].map((d) => ({
+        let docs = [...col(c).values()].map((d) => ({
           d,
           idx: indexValues(c, d.value),
         }));

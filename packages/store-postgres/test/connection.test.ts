@@ -95,6 +95,40 @@ const insert = (id: string) => (tx: StoreTx) =>
 
 afterEach(() => vi.useRealTimers());
 
+describe('operations that outlive their transaction (FIX-106)', () => {
+  it('a branch left over from an attempt that lost a conflict sends nothing into the next one', async () => {
+    const conflicts = [failsWith('40001')];
+    const s = setup({}, (text) => {
+      const conflict = /^SELECT .*c_tasks/.test(text) && conflicts.pop();
+      return conflict ? Promise.reject(conflict) : undefined;
+    });
+    let attempts = 0;
+    let goOn!: () => void;
+    const secondAttempt = new Promise<void>((r) => (goOn = r));
+    let left!: Promise<AgentropyError>;
+    await s.store.transaction(async (tx) => {
+      const branch = async () => {
+        await insert('b')(tx);
+        return tx.find('sessions', {}); // sends the write
+      };
+      if (++attempts === 1) {
+        left = failure(secondAttempt.then(branch));
+        await tx.get('tasks', 'x');
+      }
+      goOn();
+      await left;
+      await branch();
+    });
+    expect([attempts, (await left).code]).toEqual([2, 'Internal']);
+    expect(
+      (await s.store.transaction((tx) => tx.find('sessions', {}))).map(
+        (d) => d.id,
+      ),
+    ).toEqual(['b']);
+    await s.db.close();
+  });
+});
+
 describe('a connection that drops while a transaction holds it (FIX-093)', () => {
   it('fails that transaction with ProviderUnavailable, not the process; the next one gets another connection', async () => {
     const s = setup();

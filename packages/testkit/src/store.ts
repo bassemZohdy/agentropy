@@ -1,5 +1,10 @@
 /** Reusable Store conformance suite (ADR-0017): every adapter (memory, SQLite, later PostgreSQL) must pass it. */
-import { AgentropyError, isAgentropyError, type Store } from '@agentropy/core';
+import {
+  AgentropyError,
+  isAgentropyError,
+  type Store,
+  type StoreTx,
+} from '@agentropy/core';
 import type { TestApi } from './communication.js';
 
 async function code(p: Promise<unknown>): Promise<string> {
@@ -338,6 +343,90 @@ export function defineStoreConformance(
             (await tx.find('effects', {})).length,
           ]),
         ).toEqual([8, 8]);
+        await s.close();
+      },
+    );
+
+    t.it(
+      'operations that a callback starts together take effect in that order, and none is lost',
+      async () => {
+        const s = await o.create();
+        const values = async (docs: ReturnType<StoreTx['find']>) =>
+          (await docs).map((d) => [d.id, (d.value as { n: number }).n]);
+        await s.transaction(async (tx) => {
+          await tx.insert('effects', 'a', { taskId: 't', n: 1 });
+          const [before] = await Promise.all([
+            values(tx.find('effects', {})),
+            tx.update('effects', 'a', 1, { taskId: 't', n: 2 }),
+            tx.insert('effects', 'b', { taskId: 't', n: 1 }),
+          ]);
+          const after = await Promise.all([
+            values(tx.find('effects', { where: { taskId: 't' } })),
+            values(tx.find('effects', {})),
+          ]);
+          const value = { taskId: 't', n: 0 };
+          await Promise.all(
+            ['c', 'd'].map((id, i) => {
+              value.n = i; // what is written is the value at the time of the call
+              return tx.insert('effects', id, value);
+            }),
+          );
+          const now = [
+            ['a', 2],
+            ['b', 1],
+          ];
+          t.expect([before, after]).toEqual([[['a', 1]], [now, now]]);
+        });
+        t.expect(
+          await s.transaction((tx) => values(tx.find('effects', {}))),
+        ).toEqual([
+          ['a', 2],
+          ['b', 1],
+          ['c', 0],
+          ['d', 1],
+        ]);
+        await s.close();
+      },
+    );
+
+    t.it(
+      'an operation that comes after the end of its transaction is refused, and changes nothing',
+      async () => {
+        const s = await o.create();
+        const value = { taskId: 't' };
+        let ended!: StoreTx;
+        await s.transaction(async (tx) => {
+          ended = tx;
+          await tx.insert('effects', 'a', value);
+        });
+        const late: Promise<string>[] = [];
+        const failed = s.transaction(async (tx) => {
+          // One branch fails, and the transaction with it, while the other still has something to do.
+          const branch = async () => {
+            for (let i = 0; i < 50; i++) await tx.get('effects', 'a');
+            await tx.insert('effects', 'b', value);
+          };
+          late.push(code(branch()));
+          await tx.get('effects', 'a');
+          throw new AgentropyError('QuotaExceeded', 'this branch fails');
+        });
+        t.expect(await code(failed)).toBe('QuotaExceeded');
+        late.push(
+          code(ended.get('effects', 'a')),
+          code(ended.find('effects', {})),
+          code(ended.insert('effects', 'c', value)),
+          code(ended.update('effects', 'a', 1, value)),
+          code(ended.remove('effects', 'a', 1)),
+        );
+        t.expect(await Promise.all(late)).toEqual(
+          Array.from({ length: 6 }, () => 'Internal'),
+        );
+        t.expect(
+          (await s.transaction((tx) => tx.find('effects', {}))).map((d) => [
+            d.id,
+            d.revision,
+          ]),
+        ).toEqual([['a', 1]]);
         await s.close();
       },
     );
