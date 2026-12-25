@@ -24,6 +24,8 @@ export default defineConfig({
     environment: 'node',
     passWithNoTests: false,
     setupFiles: ['./vitest.setup.ts'],
+    // The files that tests create go into one folder, which is removed at the end (TASK-113).
+    globalSetup: ['./vitest.global.ts'],
     // PGlite-backed suites (embedded WASM PostgreSQL) take seconds per test on shared CI runners.
     testTimeout: 30_000,
     // TASK-033.4: `vitest run --coverage` reports V8 coverage of the library sources. TASK-047: it also fails below the
