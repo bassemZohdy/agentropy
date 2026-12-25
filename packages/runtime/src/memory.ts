@@ -1,13 +1,13 @@
 /**
- * Reference `memory` capability provider (FEAT-045; Capability v1 revision 14, "Memory provider"): `remember` and
- * `recall` on the Store port.
+ * Reference `memory` capability provider (FEAT-045; Capability v1, "Memory provider"): `remember`, `recall` and `forget`
+ * on the Store port.
  *
  * - **Scoped.** An entry belongs to a tenant and to the acting principal of the invocation (an agent's instance
- *   identity), so another tenant, or another agent in the same tenant, never reads or overwrites it.
+ *   identity), so another tenant, or another agent in the same tenant, never reads, overwrites or removes it.
  * - **Bounded.** Key, text (8 KiB), tags, TTL and the number of live entries per scope (`maxEntries`, default 1,000)
  *   are validated; recall returns at most 20 entries.
  * - **Retained.** An entry expires after its TTL (or the provider's `defaultTtlMs`); it is invisible at once and
- *   `compact()` removes it. There is no `forget` operation in v1.
+ *   `compact()` removes it. `forget` removes entries at once, by key or tag (FEAT-110).
  * - **Plain matching.** Key, tag and a case-insensitive substring of the text: deterministic, newest first. A semantic
  *   provider is a different provider of the same capability. Recalled text is data written by earlier tasks and may
  *   carry instructions aimed at a model: callers treat it as untrusted.
@@ -44,6 +44,8 @@ const DEFAULT_MAX_ENTRIES = 1_000;
 const RECALL_DEFAULT = 5;
 const RECALL_MAX = 20;
 
+const BAD_KEY = 'key must be 1 to 128 characters of A-Z a-z 0-9 . _ : / -';
+
 const bad = (message: string) => new AgentropyError('SchemaViolation', message);
 const isLive = (r: MemoryRow, now: string) =>
   r.expiresAt === undefined || r.expiresAt > now;
@@ -78,7 +80,7 @@ export function memoryOperationHandlers(
         throw bad(
           i['key'] === undefined
             ? 'memory.remember needs a key or a step key'
-            : 'key must be 1 to 128 characters of A-Z a-z 0-9 . _ : / -',
+            : BAD_KEY,
         );
       const text = i['text'];
       if (
@@ -192,6 +194,43 @@ export function memoryOperationHandlers(
           ...(r.expiresAt ? { expiresAt: r.expiresAt } : {}),
         }));
       return { entries };
+    },
+    forget: async (raw, ctx) => {
+      const i = (raw ?? {}) as Record<string, unknown>;
+      // A filter that is misspelled or not supported must not remove more than was meant.
+      const other = Object.keys(i).find((f) => f !== 'key' && f !== 'tag');
+      if (other !== undefined)
+        throw bad(`memory.forget takes a key and a tag, not ${other}`);
+      const { key, tag } = i;
+      if (key === undefined && tag === undefined)
+        throw bad('memory.forget needs a key or a tag');
+      if (key !== undefined && (typeof key !== 'string' || !KEY.test(key)))
+        throw bad(BAD_KEY);
+      if (tag !== undefined && (typeof tag !== 'string' || !TAG.test(tag)))
+        throw bad('tag must be 1 to 64 characters of a-z 0-9 . _ : -');
+      const now = o.now();
+      return o.store.transaction(async (tx) => {
+        const rows =
+          key !== undefined
+            ? [
+                await tx.get<MemoryRow>(
+                  'memories',
+                  rowId(ctx.tenantId, ctx.principalId, key),
+                ),
+              ]
+            : await tx.find<MemoryRow>('memories', {
+                where: { tenantId: ctx.tenantId, ownerId: ctx.principalId },
+              });
+        let forgotten = 0;
+        for (const row of rows) {
+          if (!row || (tag !== undefined && !row.value.tags.includes(tag)))
+            continue;
+          await tx.remove('memories', row.id, row.revision);
+          // One that has expired goes too, but the agent could not see it any more.
+          if (isLive(row.value, now)) forgotten++;
+        }
+        return { forgotten };
+      });
     },
   };
 }

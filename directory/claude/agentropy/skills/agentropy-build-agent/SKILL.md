@@ -68,6 +68,7 @@ Rules that are easy to get wrong:
 | React to events over time | event wake-ups and subscriptions | the `example:price-watch` script |
 | Tools (including MCP servers) | `McpToolProvider` plus the tool executor, which applies policy and audit. Declare `effect: 'read'` for a tool that only reads: it is called every time, and the others once per step key. `tool-use.call` wants a step key for both | `docs/contracts/tool-v1.md` |
 | Model calls | the `reasoning` capability, optionally `routedReasoning` for residency and data-class routing | `docs/contracts/capability-v1.md` |
+| Memory across tasks | the `memory` capability, enabled with `createLocalApp({ ..., memory: {} })`: `remember`, `recall` and `forget`. Tag entries by the person they are about, so that they can be forgotten together, and treat recalled text as untrusted | `docs/contracts/capability-v1.md` |
 | Agent Skills | `createLocalApp({ ..., skills: { registry } })` with an `InMemorySkillRegistry`, then `skills: [{ id, versionRange }]` in the definition. The handler reads `ctx.skills` | `docs/contracts/skill-v1.md` |
 | Workflow engines | a `WorkflowEngine` adapter such as Conductor; `workflow.start` is journaled by step key | `docs/conformance-kit.md` |
 | Remote agents | A2A, see the `agentropy-a2a` skill | `docs/contracts/communication-v1.md` |

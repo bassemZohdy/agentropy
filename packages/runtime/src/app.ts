@@ -136,7 +136,7 @@ export interface LocalAppOptions {
   };
   /** Model provider behind `reasoning.complete` (bounded tools and budget), e.g. `openAICompatibleReasoning(…)`. */
   reasoning?: ReasoningProvider;
-  /** Enables the reference `memory` capability (`remember`, `recall`) on the store (FEAT-045). */
+  /** Enables the reference `memory` capability (`remember`, `recall`, `forget`) on the store (FEAT-045). */
   memory?: MemoryOptions;
   /** Deterministic workflow engine behind `workflow.start` / `workflow.status`; completions wake waiting tasks. */
   workflow?: WorkflowEngine;

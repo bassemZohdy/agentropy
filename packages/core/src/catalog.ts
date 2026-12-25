@@ -147,6 +147,7 @@ export const CAPABILITY_CATALOG: readonly CapabilityContract[] = [
   behavior('memory', [
     ['recall', 'read'],
     ['remember', 'internal'],
+    ['forget', 'internal'],
   ]),
   behavior('workflow', [
     ['start', 'external'],
