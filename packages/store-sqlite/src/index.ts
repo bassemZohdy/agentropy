@@ -43,12 +43,13 @@ const isBusy = (err: unknown) =>
 /**
  * SQLite errors never leave the adapter raw (a message can carry SQL text), as in the PostgreSQL adapter: a lock another
  * process keeps past `lockTimeoutMs` is a retryable Timeout, a file or disk that cannot be used ProviderUnavailable
- * (retryable), anything else Internal. Only the result code and SQLite's fixed description of it are kept.
+ * (retryable), anything else Internal. Only the result code and SQLite's fixed description of it are kept, and `kind`,
+ * by which the runtime knows whose failure it is (FIX-103).
  */
 function fromSqlite(err: unknown): unknown {
   const code = sqliteCode(err);
   if (code === undefined) return err;
-  const details = { sqliteCode: code };
+  const details = { kind: 'store', sqliteCode: code };
   if (isBusy(err))
     return new AgentropyError(
       'Timeout',

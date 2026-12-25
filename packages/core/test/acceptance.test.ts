@@ -7,7 +7,7 @@ import {
 } from '../src/acceptance.js';
 import type { AgentDefinition, TrustedPrincipal } from '../src/agent.js';
 import { BUILTIN_PROFILES, CAPABILITY_CATALOG } from '../src/catalog.js';
-import { isAgentropyError } from '../src/errors.js';
+import { AgentropyError, isAgentropyError } from '../src/errors.js';
 import type {
   AgentImplementationProvider,
   ImplementationFeatures,
@@ -368,6 +368,30 @@ describe('tool resolution (Tool v1)', () => {
         )
       ).omitted,
     ).toEqual([{ kind: 'tool', id: 'x.y', code: 'PermissionDenied' }]);
+  });
+
+  it('a selection is not omitted because the store cannot say whether it is there (FIX-107)', async () => {
+    const failure = (details?: Record<string, unknown>) =>
+      new AgentropyError('ProviderUnavailable', 'away', {
+        ...(details ? { details } : {}),
+      });
+    for (const [kind, over] of [
+      ['tool', (e: Error) => ({ toolVersions: () => Promise.reject(e) })],
+      ['skill', (e: Error) => ({ skillVersions: () => Promise.reject(e) })],
+    ] as const) {
+      const definition = def({
+        [`${kind}s`]: [{ id: 'x.y', versionRange: '*', required: false }],
+      });
+      await expectCode(
+        accept(definition, env(over(failure({ kind: 'store' })))),
+        'ProviderUnavailable',
+        { kind: 'store' },
+      );
+      // Another service that is away is what "optional" is for.
+      expect((await accept(definition, env(over(failure())))).omitted).toEqual([
+        { kind, id: 'x.y', code: 'ProviderUnavailable' },
+      ]);
+    }
   });
 
   it('a PDP outage fails closed even for an optional tool (ADR-0025)', async () => {

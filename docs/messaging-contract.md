@@ -1,6 +1,6 @@
 # Agent collaboration and messaging contracts
 
-**Status: proposed design, revision 5 (2026-11-14)**, informed by langgraph-flows' transport-neutral command/query/event model. Revision 2 fixes the retry rule to match [Agent v1](contracts/agent-v1.md), makes agent fields optional for non-agent messages, and adds the `TaskEvent` shape. Revision 5 (FIX-064) bounds the work of one drain call and renews the leader lease during a drain (see the M1 implementation paragraph). Revision 4 (FEAT-027.3) adds the relay leader lease and the activation ingress described below. Revision 3 records what the M1 implementation (FEAT-019) fixed: the outbox row and relay semantics below, boundary envelope validation, and that recording a cancel request on a running task is a record change, so its `taskCancelRequested` event carries the new revision with sequence 1. Errors: [Errors v1](contracts/errors-v1.md).
+**Status: proposed design, revision 6 (2026-12-25)**, informed by langgraph-flows' transport-neutral command/query/event model. Revision 6 (FIX-102) says that the revisions in a task's events can skip numbers. Revision 2 fixes the retry rule to match [Agent v1](contracts/agent-v1.md), makes agent fields optional for non-agent messages, and adds the `TaskEvent` shape. Revision 5 (FIX-064) bounds the work of one drain call and renews the leader lease during a drain (see the M1 implementation paragraph). Revision 4 (FEAT-027.3) adds the relay leader lease and the activation ingress described below. Revision 3 records what the M1 implementation (FEAT-019) fixed: the outbox row and relay semantics below, boundary envelope validation, and that recording a cancel request on a running task is a record change, so its `taskCancelRequested` event carries the new revision with sequence 1. Errors: [Errors v1](contracts/errors-v1.md).
 
 ## Invariants
 
@@ -58,7 +58,7 @@ interface TaskEvent {
 }
 ```
 
-Consumers order and deduplicate by `(revision, sequence)` and by `eventId`; they drop anything `<=` the last seen pair. `notificationCreated.data` is the `notification.notify` input plus `entryId` and `stepKey`; it is the **only** source of user notification inbox entries. `humanActionRequested/Resolved.data` carries the request ID and revision.
+Consumers order and deduplicate by `(revision, sequence)` and by `eventId`; they drop anything `<=` the last seen pair. Revisions only rise, but they can skip numbers: a task also notes what its briefings have shown, for which there is no event, so a gap does not mean that an event was lost (revision 6). `notificationCreated.data` is the `notification.notify` input plus `entryId` and `stepKey`; it is the **only** source of user notification inbox entries. `humanActionRequested/Resolved.data` carries the request ID and revision.
 
 The sending-side actor field is evidence of **claimed** identity, not proof. Trusted gateways/services must derive or verify principals and delegation grants, and reject tenant/actor spoofing.
 

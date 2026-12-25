@@ -205,9 +205,12 @@ describe('PostgresStore', () => {
     });
     await capped.migrate();
     failCommits = 100;
-    expect(
-      await code(capped.transaction((tx) => tx.insert('sessions', 's2', {}))),
-    ).toBe('StaleRevision');
+    await expect(
+      capped.transaction((tx) => tx.insert('sessions', 's2', {})),
+    ).rejects.toMatchObject({
+      code: 'StaleRevision',
+      details: { kind: 'store', reason: 'serialization' },
+    });
     // FEAT-032.1: one retried conflict, then the exhausted one.
     expect(counted).toEqual(
       ['retried', 'exhausted'].map((outcome) => [
@@ -247,7 +250,7 @@ describe('PostgresStore', () => {
     expect(err).toMatchObject({
       code: 'Internal',
       message: 'Database error (42703)',
-      details: { sqlstate: '42703' },
+      details: { kind: 'store', sqlstate: '42703' },
     });
     expect(JSON.stringify(err)).not.toContain('secret_column');
     expect(

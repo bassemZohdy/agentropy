@@ -25,7 +25,7 @@
 |---|---|---|---|---|---|
 | TM-01 | F1 caller → AgentService | S | Envelope claims another actor or tenant | Transport principal replaces envelope actor/tenant; cross-tenant targets are `TenantMismatch` | `packages/testkit/test/security.test.ts` |
 | TM-02 | F1 caller → AgentService | S | Unauthenticated call | `Unauthenticated` before any state is read | `packages/testkit/test/delivery.test.ts` |
-| TM-03 | F1 caller → AgentService | T | Replayed or modified request reuses an idempotency key | Fingerprinted idempotency records: same key + different request is `IdempotencyConflict`; redeliveries return the original handle | `packages/runtime/test/task-service.test.ts` |
+| TM-03 | F1 caller → AgentService | T | Replayed or modified request reuses an idempotency key | Fingerprinted idempotency records: same key + different request is `IdempotencyConflict`; redeliveries return the original handle. The same holds for the step keys of an agent's delegations and tool calls, except that a later attempt of the same activation gets what the step has done | `packages/runtime/test/task-service.test.ts` |
 | TM-04 | F1 caller → AgentService | I | Probing other users' tasks or instances by ID | Not-owner and other-tenant reads are `NotFound`; listings are owner-scoped | `packages/testkit/test/owner-control.test.ts` |
 | TM-05 | F1 caller → AgentService | D | One tenant floods acceptance | Per-tenant quotas (active tasks, accepts per minute, instances) checked in the accepting transaction | `packages/testkit/test/tenancy.test.ts` |
 | TM-06 | F1 caller → AgentService | E | Delegating to another user's agent | Only owner, shares, same-owner agents and trusted services may delegate | `packages/testkit/test/governance.test.ts` |
@@ -78,7 +78,7 @@
 
 ## Residual risks (accepted for M2)
 
-- A compromised process or store can read task data; encryption at rest and KMS integration are deployment concerns (FEAT-028.5/.8). Audit anchoring protects only as well as the anchor sink is isolated from store writers.
+- A compromised process or store can read task data, which includes the recorded outputs of tools with an effect; encryption at rest and KMS integration are deployment concerns (FEAT-028.5/.8). Audit anchoring protects only as well as the anchor sink is isolated from store writers.
 - Break-glass is not adopted; administrative dual control and data residency are deployment policy ([ADR-0030](../adr/0030-hardening-and-d24-decisions.md)).
 - Quotas are per tenant only; per-user quotas and cost attribution are M3.
 - **Multi-worker deployments (F9).** Every worker holds the same store credentials, and anything that can write the store is trusted as a worker: it can claim work under any `workerId` and read every tenant's data. Mitigations are deployment policy: one database role per deployment with rights on its own schema only, TLS to the database, and the default-deny NetworkPolicy (`deploy/kubernetes`) so only worker pods reach the database. Per-worker identities and row-level tenant isolation in the database are not implemented.

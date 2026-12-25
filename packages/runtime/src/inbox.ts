@@ -5,7 +5,7 @@
  *   so a replayed step returns the original `entryId` and never creates a second entry (AC-07 internal half).
  * - `InboxProjector` turns published events into entries; it is idempotent per event ID and never changes task state.
  * - `conversation.briefing` returns entries not yet presented at their current revision and marks them presented
- *   in the same transaction, so a later turn does not repeat an unchanged entry.
+ *   in the same transaction, so a later turn does not repeat an unchanged entry. An attempt that fails gives them back.
  */
 import {
   AgentropyError,
@@ -14,9 +14,17 @@ import {
   type InboxMarker,
   type NotifyInput,
   type Severity,
+  type StoredDocument,
   type StoreTx,
   type TrustedPrincipal,
 } from '@agentropy/core';
+import { journaled } from './effects.js';
+import {
+  giveBack,
+  MAX_SHOWN,
+  settle,
+  type StoredInboxEntry,
+} from './inbox-entry.js';
 import {
   toTaskEvent,
   type EventConsumer,
@@ -31,49 +39,31 @@ import {
 import {
   hashKey,
   type OutboxRecord,
+  type StoredExecution,
   type TaskRecord,
   type TaskService,
 } from './task-service.js';
 
-export interface StoredInboxEntry extends InboxEntry {
-  ownerId: string;
-  status: 'open' | 'resolved';
-  /** Recent source event IDs already applied (projection idempotency). */
-  applied: string[];
-  /**
-   * 1 while the entry is neither acknowledged nor presented at its current revision, i.e. the briefing may show it.
-   * Indexed; kept in step by `settle` on every write. Entries written before the field existed lack it.
-   */
-  pending?: 0 | 1;
-}
-
-/** The entry with `pending` recomputed from its markers and revision. */
-const settle = (e: StoredInboxEntry): StoredInboxEntry => ({
-  ...e,
-  pending:
-    !e.markers.acknowledgedAt && e.markers.presentedRevision !== e.revision
-      ? 1
-      : 0,
-});
-
-export interface EffectRecord {
-  taskId: string;
-  operation: string;
-  stepKey?: string;
-  result: unknown;
-  at: string;
-}
+export type { StoredInboxEntry } from './inbox-entry.js';
 
 const SEVERITIES: readonly Severity[] = ['critical', 'high', 'normal', 'low'];
 const APPLIED_KEPT = 50;
 
 /** Public shape: storage bookkeeping removed. */
 export function publicEntry(e: StoredInboxEntry): InboxEntry {
-  const { ownerId: _o, status: _s, applied: _a, pending: _p, ...entry } = e;
+  const {
+    ownerId: _o,
+    status: _s,
+    applied: _a,
+    pending: _p,
+    returned: _r,
+    ...entry
+  } = e;
   void _o;
   void _s;
   void _a;
   void _p;
+  void _r;
   return entry;
 }
 
@@ -81,6 +71,25 @@ function authenticated(caller: TrustedPrincipal | undefined): TrustedPrincipal {
   if (!caller?.id || !caller.tenantId)
     throw new AgentropyError('Unauthenticated', 'No trusted principal');
   return caller;
+}
+
+/** The turn's task, for as long as the handler that asks still holds it: a later attempt has its own briefing. */
+async function runningTask(
+  tx: StoreTx,
+  turn: { taskId: string; executionId: string },
+): Promise<StoredDocument<TaskRecord>> {
+  const execution = await tx.get<StoredExecution>(
+    'executions',
+    turn.executionId,
+  );
+  const task = await tx.get<TaskRecord>('tasks', turn.taskId);
+  if (execution?.value.state !== 'running' || !task)
+    throw new AgentropyError(
+      'StaleRevision',
+      'Execution no longer holds the lease',
+      { details: { reason: 'fenced' } },
+    );
+  return task;
 }
 
 export interface InboxServiceOptions {
@@ -159,14 +168,26 @@ export class InboxService {
    * Turn-start briefing (R-36, R-26): entries not yet presented at their current revision, filtered and ordered by
    * the delivery policy (interrupts first, then severity, then age), marked presented in the same transaction.
    * On-demand entries are left unpresented and only counted.
+   *
+   * What a `turn` is shown is noted on its task: it is pending again if the attempt does not get through (FIX-102).
    */
   async briefing(
     user: TrustedPrincipal,
     limit = 10,
+    turn?: Pick<
+      CapabilityInvocationContext,
+      'taskId' | 'executionId' | 'callId'
+    >,
   ): Promise<{ entries: InboxEntry[]; onDemand: number }> {
     const p = authenticated(user);
     const prefs = (await this.options.preferences?.(p)) ?? {};
     return this.store.transaction(async (tx) => {
+      const task = turn && (await runningTask(tx, turn));
+      // This very call has been answered before, but the answer was lost with the connection to the store.
+      const repeated = (task?.value.briefings ?? []).filter(
+        (b) => b.callId !== undefined && b.callId === turn?.callId,
+      );
+      await giveBack(tx, repeated, false);
       // Only entries the briefing may show: `pending` 1, plus entries written before the field existed (null).
       const docs = (
         await Promise.all(
@@ -205,7 +226,7 @@ export class InboxService {
               SEVERITY_ORDER.indexOf(b.decision.severity) ||
             a.d.seq - b.d.seq,
         )
-        .slice(0, Math.min(Math.max(limit, 1), 50));
+        .slice(0, Math.min(Math.max(limit, 1), MAX_SHOWN));
       const now = this.tasks.o.now();
       const entries: InboxEntry[] = [];
       for (const { d, decision } of shown) {
@@ -225,6 +246,32 @@ export class InboxService {
         );
         entries.push({ ...publicEntry(next), severity: decision.severity });
       }
+      if (task && (shown.length || repeated.length))
+        await tx.update<TaskRecord>('tasks', task.id, task.revision, {
+          ...task.value,
+          briefings: [
+            ...(task.value.briefings ?? []).filter(
+              (b) => !repeated.includes(b),
+            ),
+            {
+              activation: task.value.activation,
+              ...(turn?.callId ? { callId: turn.callId } : {}),
+              at: now,
+              entries: shown.map(({ d }) => ({
+                entryId: d.id,
+                revision: d.value.revision,
+                before: {
+                  ...(d.value.markers.presentedAt !== undefined
+                    ? { presentedAt: d.value.markers.presentedAt }
+                    : {}),
+                  ...(d.value.markers.presentedRevision !== undefined
+                    ? { presentedRevision: d.value.markers.presentedRevision }
+                    : {}),
+                },
+              })),
+            },
+          ],
+        });
       return { entries, onDemand: onDemand.length };
     });
   }
@@ -506,46 +553,6 @@ function validateNotify(input: unknown): NotifyInput {
   };
 }
 
-/**
- * Platform-internal effect journal: runs `effect` at most once per idempotency key, in the same transaction
- * as the journal write, and returns the original result on replay.
- */
-export async function journaled<T>(
-  tasks: TaskService,
-  ctx: CapabilityInvocationContext,
-  operation: string,
-  effect: (
-    tx: StoreTx,
-    task: { id: string; revision: number; value: TaskRecord },
-  ) => Promise<T>,
-): Promise<T> {
-  if (!ctx.idempotencyKey)
-    throw new AgentropyError(
-      'SchemaViolation',
-      `${operation} requires a stepKey`,
-      {
-        details: { reason: 'missingStepKey' },
-      },
-    );
-  const effectId = `effect:${ctx.idempotencyKey}`;
-  return tasks.o.store.transaction(async (tx) => {
-    const done = await tx.get<EffectRecord>('effects', effectId);
-    if (done) return done.value.result as T;
-    const task = await tx.get<TaskRecord>('tasks', ctx.taskId);
-    if (!task || task.value.tenantId !== ctx.tenantId)
-      throw new AgentropyError('NotFound', 'Task not found');
-    const result = await effect(tx, task);
-    await tx.insert<EffectRecord>('effects', effectId, {
-      taskId: ctx.taskId,
-      operation,
-      ...(ctx.stepKey ? { stepKey: ctx.stepKey } : {}),
-      result,
-      at: tasks.o.now(),
-    });
-    return result;
-  });
-}
-
 /** Built-in `notification.notify` and `conversation.briefing` handlers. */
 export function inboxOperationHandlers(
   tasks: TaskService,
@@ -585,6 +592,7 @@ export function inboxOperationHandlers(
       return inbox.briefing(
         { id: task.value.ownerId, type: 'user', tenantId: task.value.tenantId },
         limit,
+        ctx,
       );
     },
   };

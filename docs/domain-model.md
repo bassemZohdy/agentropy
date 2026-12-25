@@ -15,7 +15,7 @@
 | WakeupRegistration | `id`, `taskId`, conditions, `timeoutAt`, `status` (`armed`/`fired`/`revoked`) | Durable wake-up intent; the scheduler/event layer reads only this | Until fired or revoked |
 | EventSubscription + mailbox | `subscription`, `taskId`, source, filter; pending events in arrival order | Buffers matching events between activations so none are lost | Until task terminal or unsubscribed |
 | EffectiveCapabilitySnapshot | `snapshotId`, bindings, `policyRef` | Exact resolved capability/provider versions pinned to a task | Immutable |
-| EffectJournalEntry | `idempotencyKey`, `taskId`, `stepKey`, result ref | Records completed external effects for replay safety | Retained ≥ task lifetime |
+| EffectJournalEntry | `idempotencyKey`, `taskId`, `operation`, `stepKey`, tool, request digest, result | Records completed effects of a task, one per step key, for replay safety | Retained ≥ task lifetime |
 | OutboxRecord | `eventId`, aggregate id + `revision`, type, payload, `publishedAt`, lease | Transactional event publication | Until published + retention |
 | HumanActionRequest | `requestId`, `taskId`, kind, schema, assignees, `dueAt`, `status`, `revision` | Typed approval/input request | Until resolved/expired/revoked |
 | InboxEntry | `entryId`, `userId`, `tenantId`, source event ref, category, effective priority, delivery markers | User-scoped projection of significant events | Retention policy |

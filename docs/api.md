@@ -288,7 +288,7 @@ Registries, task service, runtime, scheduler, providers and the local app facade
 | `DirectToolProvider` | class | [runtime/src/tools.ts](../packages/runtime/src/tools.ts) | Direct adapter: calls an in-process function selected by `config.function`. |
 | `DiscoveryQuery` | interface | [runtime/src/registry.ts](../packages/runtime/src/registry.ts) |  |
 | `DispatchGate` | interface | [runtime/src/task-service.ts](../packages/runtime/src/task-service.ts) | ADR-0024 activation eligibility gate: scheduler metadata, never a task status (store doc revision = gateRevision). |
-| `EffectRecord` | interface | [runtime/src/inbox.ts](../packages/runtime/src/inbox.ts) |  |
+| `EffectRecord` | interface | [runtime/src/effects.ts](../packages/runtime/src/effects.ts) |  |
 | `EventConsumer` | interface | [runtime/src/outbox.ts](../packages/runtime/src/outbox.ts) |  |
 | `fairOrder` | function | [runtime/src/runtime.ts](../packages/runtime/src/runtime.ts) | Fair dispatch order (M3-02): round-robin across tenants, oldest first within each tenant, so one tenant's backlog cannot starve another's on a shared pool. |
 | `FaultHook` | interface | [runtime/src/outbox.ts](../packages/runtime/src/outbox.ts) | Structural fault hook (the testkit FaultInjector satisfies it); production passes nothing. |
@@ -315,7 +315,7 @@ Registries, task service, runtime, scheduler, providers and the local app facade
 | `InMemoryToolRegistry` | class | [runtime/src/tools.ts](../packages/runtime/src/tools.ts) |  |
 | `InstanceAudit` | type | [runtime/src/registry.ts](../packages/runtime/src/registry.ts) | Written in the transaction of a lifecycle change (Security v1 revision 9): the facade turns it into the audit intent, so the change and its audit record comm… |
 | `InstanceDirectory` | class | [runtime/src/registry.ts](../packages/runtime/src/registry.ts) | Logical agent identities, owner- and tenant-scoped (Agent v1; runtime contract §3). |
-| `journaled` | function | [runtime/src/inbox.ts](../packages/runtime/src/inbox.ts) | Platform-internal effect journal: runs `effect` at most once per idempotency key, in the same transaction as the journal write, and returns the original resu… |
+| `journaled` | function | [runtime/src/effects.ts](../packages/runtime/src/effects.ts) | Platform-internal effect journal: runs `effect` at most once per idempotency key, in the same transaction as the journal write, and returns the original resu… |
 | `LocalApp` | interface | [runtime/src/app.ts](../packages/runtime/src/app.ts) |  |
 | `LocalAppOptions` | interface | [runtime/src/app.ts](../packages/runtime/src/app.ts) |  |
 | `localAppTarget` | function | [runtime/src/a2a-server.ts](../packages/runtime/src/a2a-server.ts) | Exposes one instance of a LocalApp as an A2A target (inbound), reusing every AgentService check. |
@@ -383,7 +383,7 @@ Registries, task service, runtime, scheduler, providers and the local app facade
 | `sseFrames` | function | [runtime/src/a2a-sse.ts](../packages/runtime/src/a2a-sse.ts) | Server-Sent Events serialization of stream frames (`text/event-stream`). |
 | `StoredExecution` | interface | [runtime/src/task-service.ts](../packages/runtime/src/task-service.ts) |  |
 | `StoredHumanAction` | interface | [runtime/src/human-actions.ts](../packages/runtime/src/human-actions.ts) | Stored form; `revision` is the store document revision (the value the user must echo back). |
-| `StoredInboxEntry` | interface | [runtime/src/inbox.ts](../packages/runtime/src/inbox.ts) |  |
+| `StoredInboxEntry` | interface | [runtime/src/inbox-entry.ts](../packages/runtime/src/inbox-entry.ts) |  |
 | `Subscription` | interface | [runtime/src/wakeups.ts](../packages/runtime/src/wakeups.ts) |  |
 | `TaskEventStream` | class | [runtime/src/outbox.ts](../packages/runtime/src/outbox.ts) | Live TaskEvent fan-out for `AgentService.subscribe`: replays committed events from the outbox, then follows relay deliveries. |
 | `TaskRecord` | interface | [runtime/src/task-service.ts](../packages/runtime/src/task-service.ts) |  |

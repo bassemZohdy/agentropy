@@ -22,7 +22,9 @@ import {
   type ReasoningResult,
   type ReasoningToolSpec,
 } from '@agentropy/core';
+import { randomUUID } from 'node:crypto';
 import { ReplyTooLarge, readBoundedJson } from './bounded-body.js';
+import { outlastOutage, outside } from './outage.js';
 import type { TaskRecord, TaskService } from './task-service.js';
 import type { InMemoryToolRegistry } from './tools.js';
 
@@ -32,11 +34,11 @@ interface UsageRecord {
   outputTokens: number;
   calls: number;
   /**
-   * Output tokens reserved by calls of one activation that have not finished (FEAT-041.3): concurrent calls
-   * cannot overspend the budget together. Tagged with the execution, so a reservation left by a crashed
-   * activation never blocks its successor.
+   * Output tokens reserved by calls that have not finished, by call ID (FEAT-041.3): concurrent calls cannot overspend
+   * the budget together. Only those of the running execution count, so a reservation left by a crashed activation never
+   * blocks its successor. A call is counted when its reservation goes, so it is counted once (FIX-103).
    */
-  reserved?: { executionId: string; tokens: number };
+  reserved?: Record<string, { executionId: string; tokens: number }>;
 }
 
 /** Routing hints are plain identifiers; anything else is dropped rather than passed on. */
@@ -152,15 +154,17 @@ export function reasoningOperationHandlers(o: {
         input.maxTokens ?? o.defaultMaxTokens ?? 1_024,
         cap,
       );
+      const callId = ctx.callId ?? randomUUID();
       const maxTokens = await o.tasks.o.store.transaction(async (tx) => {
         const usage = await tx.get<UsageRecord>('usage', ctx.taskId);
         const spent = usage
           ? usage.value.inputTokens + usage.value.outputTokens
           : 0;
-        const mine =
-          usage?.value.reserved?.executionId === ctx.executionId
-            ? usage.value.reserved.tokens
-            : 0;
+        const { [callId]: _own, ...others } = usage?.value.reserved ?? {};
+        void _own;
+        const mine = Object.values(others)
+          .filter((r) => r.executionId === ctx.executionId)
+          .reduce((sum, r) => sum + r.tokens, 0);
         if (budget !== undefined && spent + mine >= budget)
           throw new AgentropyError(
             'BudgetExceeded',
@@ -176,49 +180,51 @@ export function reasoningOperationHandlers(o: {
           inputTokens: usage?.value.inputTokens ?? 0,
           outputTokens: usage?.value.outputTokens ?? 0,
           calls: usage?.value.calls ?? 0,
-          reserved: { executionId: ctx.executionId, tokens: mine + grant },
+          reserved: {
+            ...others,
+            [callId]: { executionId: ctx.executionId, tokens: grant },
+          },
         };
         if (usage) await tx.update('usage', usage.id, usage.revision, next);
         else await tx.insert('usage', ctx.taskId, next);
         return grant;
       });
+      // The model has answered, and is not asked twice for one call: what follows waits for the store (FIX-103).
       const release = (used: { input: number; output: number } | undefined) =>
-        o.tasks.o.store.transaction(async (tx) => {
-          const cur = await tx.get<UsageRecord>('usage', ctx.taskId);
-          if (!cur) return;
-          const held =
-            cur.value.reserved?.executionId === ctx.executionId
-              ? cur.value.reserved.tokens
-              : 0;
-          const { reserved: _old, ...rest } = cur.value;
-          void _old;
-          const left = Math.max(0, held - maxTokens);
-          await tx.update('usage', cur.id, cur.revision, {
-            ...rest,
-            inputTokens: rest.inputTokens + (used?.input ?? 0),
-            outputTokens: rest.outputTokens + (used?.output ?? 0),
-            calls: rest.calls + (used ? 1 : 0),
-            ...(left > 0
-              ? { reserved: { executionId: ctx.executionId, tokens: left } }
-              : {}),
-          });
-        });
+        outlastOutage((again) =>
+          o.tasks.o.store.transaction(async (tx) => {
+            const cur = await tx.get<UsageRecord>('usage', ctx.taskId);
+            if (!cur) return;
+            const { reserved, ...rest } = cur.value;
+            const { [callId]: own, ...others } = reserved ?? {};
+            if (again && !own) return; // it was done, only the answer was lost
+            await tx.update('usage', cur.id, cur.revision, {
+              ...rest,
+              inputTokens: rest.inputTokens + (used?.input ?? 0),
+              outputTokens: rest.outputTokens + (used?.output ?? 0),
+              calls: rest.calls + (used ? 1 : 0),
+              ...(Object.keys(others).length ? { reserved: others } : {}),
+            });
+          }),
+        );
 
       let result: ReasoningResult;
       try {
-        result = await o.provider.complete(
-          {
-            messages,
-            maxTokens,
-            ...(input.temperature !== undefined
-              ? { temperature: input.temperature }
-              : {}),
-            ...(tools.length ? { tools } : {}),
-            ...(routeHint(input.route)
-              ? { route: routeHint(input.route)! }
-              : {}),
-          },
-          { tenantId: ctx.tenantId, taskId: ctx.taskId, signal: ctx.signal },
+        result = await outside('reasoning', () =>
+          o.provider.complete(
+            {
+              messages,
+              maxTokens,
+              ...(input.temperature !== undefined
+                ? { temperature: input.temperature }
+                : {}),
+              ...(tools.length ? { tools } : {}),
+              ...(routeHint(input.route)
+                ? { route: routeHint(input.route)! }
+                : {}),
+            },
+            { tenantId: ctx.tenantId, taskId: ctx.taskId, signal: ctx.signal },
+          ),
         );
       } catch (err) {
         // A call that failed spent nothing we know of: give its reservation back.

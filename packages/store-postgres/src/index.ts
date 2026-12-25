@@ -199,7 +199,8 @@ const pgCode = (err: unknown) =>
 
 /**
  * Database errors never leave the adapter raw (they can carry SQL text and values): connection and shutdown
- * classes become ProviderUnavailable (retryable), anything else Internal. Only the SQLSTATE is kept.
+ * classes become ProviderUnavailable (retryable), anything else Internal. Only the SQLSTATE is kept, and `kind`, by
+ * which the runtime knows whose failure it is (FIX-103).
  */
 function fromSqlState(code: string): AgentropyError {
   // Seen by the callback only: `transaction` runs it again.
@@ -207,18 +208,18 @@ function fromSqlState(code: string): AgentropyError {
     return new AgentropyError(
       'StaleRevision',
       'Transaction conflicts with a concurrent writer',
-      { details: { reason: 'serialization', sqlstate: code } },
+      { details: { kind: 'store', reason: 'serialization', sqlstate: code } },
     );
   // statement_timeout (57014) and lock_timeout (55P03) are the adapter's own bounds: a retryable Timeout.
   if (code === '57014' || code === '55P03')
     return new AgentropyError('Timeout', 'Database operation timed out', {
-      details: { sqlstate: code },
+      details: { kind: 'store', sqlstate: code },
     });
   const unavailable = UNAVAILABLE.test(code);
   return new AgentropyError(
     unavailable ? 'ProviderUnavailable' : 'Internal',
     `${unavailable ? 'Database unavailable' : 'Database error'} (${code})`,
-    { details: { sqlstate: code } },
+    { details: { kind: 'store', sqlstate: code } },
   );
 }
 
@@ -232,9 +233,10 @@ function unreachable(cause: unknown): AgentropyError {
     'ProviderUnavailable',
     `Database unavailable${code ? ` (${code})` : ''}`,
     {
-      details: code
-        ? { [SQLSTATE.test(code) ? 'sqlstate' : 'code']: code }
-        : {},
+      details: {
+        kind: 'store',
+        ...(code ? { [SQLSTATE.test(code) ? 'sqlstate' : 'code']: code } : {}),
+      },
       cause,
     },
   );
@@ -257,7 +259,7 @@ function answered<T>(
               new AgentropyError(
                 'ProviderUnavailable',
                 'Database unavailable (no answer)',
-                { details: { reason: 'no-answer' } },
+                { details: { kind: 'store', reason: 'no-answer' } },
               ),
             ),
           SILENCE_GRACE_MS,
@@ -786,7 +788,13 @@ export class PostgresStore implements Store {
           throw new AgentropyError(
             'StaleRevision',
             'Transaction kept conflicting with concurrent writers',
-            { details: { reason: 'serialization', attempts: attempt + 1 } },
+            {
+              details: {
+                kind: 'store',
+                reason: 'serialization',
+                attempts: attempt + 1,
+              },
+            },
           );
         await new Promise((r) =>
           setTimeout(r, Math.random() * 5 * 2 ** Math.min(attempt, 5)),

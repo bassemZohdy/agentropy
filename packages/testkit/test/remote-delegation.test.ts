@@ -3,8 +3,10 @@
 // Runtime A delegates to an agent on runtime B over A2A 1.0 (fake fetch into B's A2A server) and over the custom
 // broker provider sample.
 import {
+  AgentropyError,
   BUILTIN_PROFILES,
   type Agent,
+  type AgentContext,
   type AgentDefinition,
   type TrustedPrincipal,
 } from '@agentropy/core';
@@ -28,6 +30,11 @@ import { FakeAudit, FakeClock, FakePolicy } from '../src/index.js';
 
 const alice: TrustedPrincipal = { id: 'alice', type: 'user', tenantId: 't-1' };
 const carol: TrustedPrincipal = { id: 'carol', type: 'user', tenantId: 't-1' };
+const admin: TrustedPrincipal = {
+  id: 'root',
+  type: 'service',
+  tenantId: 't-1',
+};
 const peerIdentity: TrustedPrincipal = {
   id: 'runtime-a',
   type: 'service',
@@ -1022,4 +1029,238 @@ describe('a peer that keeps answering NotFound to a status poll (FIX-087)', () =
         runtimeA(server, { sync: { minMs: 0, maxMs: 0, notFoundMs } }),
       ).toThrowError(expect.objectContaining({ code: 'InvalidConfiguration' }));
   });
+});
+
+describe('remote steps repeated by a retried attempt (FIX-101)', () => {
+  /** Delegates and cancels in every attempt, and fails after both in the first. */
+  const fickle: Agent = {
+    handle: async (inv, ctx) => {
+      const child = await ctx.capabilities.invoke<unknown, { taskId: string }>(
+        'delegation',
+        'delegate',
+        {
+          target: {
+            remote: { endpoint: ENDPOINT, definitionId: 'summarizer' },
+          },
+          input: { doc: `as worded in attempt ${inv.attempt}` },
+        },
+        { stepKey: 'summarize' },
+      );
+      const { status } = await ctx.capabilities.invoke<
+        unknown,
+        { status: string }
+      >('delegation', 'cancel', { taskId: child.taskId }, { stepKey: 'stop' });
+      if (inv.attempt === 1)
+        return {
+          kind: 'failed',
+          code: 'ProviderUnavailable',
+          message: 'a later step failed',
+          retryable: true,
+        };
+      return { kind: 'completed', output: { ...child, status } };
+    },
+  };
+  const run = async (server: A2AServer) => {
+    const clock = new FakeClock('2026-12-25T00:00:00.000Z');
+    const { a, wire } = runtimeA(server, { clock });
+    a.define(
+      def('fickle', {
+        capabilities: [{ id: 'delegation', versionRange: '^1.0.0' }],
+        retryPolicy: {
+          maxAttempts: 2,
+          backoff: { initialMs: 1000, maxMs: 1000, multiplier: 1 },
+        },
+      }),
+      fickle,
+    );
+    const { taskId } = await a.delegate(
+      {
+        target: { definition: { id: 'fickle', version: '1.0.0' } },
+        input: {},
+        idempotencyKey: 'k',
+        correlationId: 'c',
+      },
+      alice,
+    );
+    await a.runUntilIdle();
+    clock.advanceBy(1000);
+    await a.runUntilIdle();
+    const methods = wire.map(
+      (w) => (JSON.parse(w) as { method: string }).method,
+    );
+    return { a, taskId, methods };
+  };
+
+  it('gets the remote task it has, whatever its words, and finds it cancelled', async () => {
+    const { b, server } = await runtimeB();
+    const { a, taskId, methods } = await run(server);
+    expect(await a.getResult(taskId, alice)).toEqual({
+      taskId: (await projections(a))[0]!.taskId,
+      agentInstanceId: ENDPOINT,
+      status: 'cancelled',
+      definition: { id: 'summarizer', version: 'remote' },
+      durability: 'none',
+    });
+    expect((await b.listTasks({}, peerIdentity)).tasks).toHaveLength(1);
+    expect(methods).toEqual(['SendMessage', 'CancelTask']);
+  });
+
+  it('a cancel whose answer was lost is settled from the state the peer reports', async () => {
+    const { server } = await runtimeB();
+    let cancels = 0;
+    const { a, taskId, methods } = await run({
+      ...server,
+      handle: async (body, ...rest) => {
+        const { method } = body as { method: string };
+        const res = await server.handle(body, ...rest);
+        // The peer has cancelled the task, but nothing of it gets through until it is asked again.
+        if (method === 'CancelTask') cancels++;
+        if (method !== 'SendMessage' && cancels < 2)
+          throw new TypeError('fetch failed');
+        return res;
+      },
+    });
+    expect(await a.getResult(taskId, alice)).toMatchObject({
+      status: 'cancelled',
+    });
+    expect(methods.filter((m) => m !== 'GetTask')).toEqual([
+      'SendMessage',
+      'CancelTask',
+      'CancelTask',
+    ]);
+  });
+
+  const peer = { remote: { endpoint: ENDPOINT, definitionId: 'summarizer' } };
+  const here = { definition: { id: 'helper', version: '1.0.0' } };
+  const nobody = { definition: { id: 'nobody', version: '1.0.0' } };
+  it.each([
+    ['here, then at the peer', here, peer, 0],
+    ['at the peer, then here', peer, here, 1],
+    ['here, then to an agent that does not exist', here, nobody, 0],
+    ['at the peer, then to one that does not exist', peer, nobody, 1],
+  ])(
+    'gets the child it has when it delegates to another agent this time: %s',
+    async (_name, first, second, sent) => {
+      const { server } = await runtimeB();
+      const clock = new FakeClock('2026-12-25T00:00:00.000Z');
+      const { a, wire } = runtimeA(server, { clock });
+      const children: string[] = [];
+      const conflicts: string[] = [];
+      const delegate = async (ctx: AgentContext, target: object) =>
+        ctx.capabilities.invoke<unknown, { taskId: string }>(
+          'delegation',
+          'delegate',
+          { target, input: { doc: 'q3' } },
+          { stepKey: 'summarize' },
+        );
+      a.define(def('helper'), {
+        handle: async () => ({ kind: 'completed', output: 'done here' }),
+      });
+      a.define(
+        def('parent', {
+          capabilities: [{ id: 'delegation', versionRange: '^1.0.0' }],
+          retryPolicy: {
+            maxAttempts: 2,
+            backoff: { initialMs: 1000, maxMs: 1000, multiplier: 1 },
+          },
+        }),
+        {
+          handle: async (inv, ctx) => {
+            const [now, other] =
+              inv.attempt === 1 ? [first, second] : [second, first];
+            children.push((await delegate(ctx, now)).taskId);
+            conflicts.push(await code(delegate(ctx, other)));
+            if (inv.attempt === 1) throw new AgentropyError('Timeout', 'later');
+            return { kind: 'completed', output: null };
+          },
+        },
+      );
+      const { taskId } = await a.delegate(
+        {
+          target: { definition: { id: 'parent', version: '1.0.0' } },
+          input: {},
+          idempotencyKey: 'k',
+          correlationId: 'c',
+        },
+        alice,
+      );
+      await a.runUntilIdle();
+      clock.advanceBy(1000);
+      await a.runUntilIdle();
+      expect((await a.getTask(taskId, alice)).status).toBe('completed');
+      expect(children).toEqual([children[0], children[0]]);
+      // Two requests of one attempt are two effects, and need a step key each.
+      expect(conflicts).toEqual(['IdempotencyConflict', 'IdempotencyConflict']);
+      const sends = wire.filter((w) => w.includes('"SendMessage"'));
+      expect(sends).toHaveLength(sent);
+      expect(
+        (await a.listTasks({}, admin)).tasks.filter(
+          (t) => t.parentTaskId === taskId,
+        ),
+      ).toHaveLength(1 - sent);
+    },
+  );
+
+  it.each([
+    ['here', here, 0],
+    ['at the peer', peer, 1],
+  ])(
+    'gets the child that 0.1.0 has made, which has no entry in the journal: %s',
+    async (_name, target, sent) => {
+      const { server } = await runtimeB();
+      const clock = new FakeClock('2026-12-25T00:00:00.000Z');
+      const { a, wire } = runtimeA(server, { clock });
+      const got: string[] = [];
+      a.define(def('helper'), {
+        handle: async () => ({ kind: 'completed', output: 'done here' }),
+      });
+      a.define(
+        def('parent', {
+          capabilities: [{ id: 'delegation', versionRange: '^1.0.0' }],
+        }),
+        {
+          handle: async (inv, ctx) => {
+            const delegate = (doc: string) =>
+              ctx.capabilities.invoke<unknown, { taskId: string }>(
+                'delegation',
+                'delegate',
+                { target, input: { doc } },
+                { stepKey: 'summarize' },
+              );
+            got.push((await delegate('q3')).taskId);
+            if (inv.activation > 1) {
+              got.push(await code(delegate('q4')));
+              return { kind: 'completed', output: null };
+            }
+            const at = new Date(clock.now() + 1000).toISOString();
+            return {
+              kind: 'waiting',
+              wakeup: { anyOf: [{ kind: 'timer', at }] },
+              checkpoint: {},
+            };
+          },
+        },
+      );
+      const { taskId } = await a.delegate(
+        {
+          target: { definition: { id: 'parent', version: '1.0.0' } },
+          input: {},
+          idempotencyKey: 'k',
+          correlationId: 'c',
+        },
+        alice,
+      );
+      await a.runUntilIdle();
+      await a.store.transaction(async (tx) => {
+        const [entry] = await tx.find('effects', { where: { taskId } });
+        await tx.remove('effects', entry!.id, entry!.revision);
+      });
+      clock.advanceBy(1000);
+      await a.runUntilIdle();
+      expect((await a.getTask(taskId, alice)).status).toBe('completed');
+      expect(got).toEqual([got[0], got[0], 'IdempotencyConflict']);
+      const sends = wire.filter((w) => w.includes('"SendMessage"'));
+      expect(sends).toHaveLength(sent);
+    },
+  );
 });

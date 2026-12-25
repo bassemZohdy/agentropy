@@ -24,7 +24,7 @@ import {
   type StoredDocument,
   type TrustedPrincipal,
 } from '@agentropy/core';
-import { journaled } from './inbox.js';
+import { journaled } from './effects.js';
 import { DEFAULT_LIMITS, assertMaxBytes } from './limits.js';
 import { pokeWakeups } from './wake-index.js';
 import {

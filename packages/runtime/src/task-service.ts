@@ -48,6 +48,8 @@ import {
   type WakeupRequest,
 } from '@agentropy/core';
 import { recordAuditIntent } from './audit.js';
+import { assertSameRequest, type Entry } from './effects.js';
+import { briefingsAfter, type ShownBriefing } from './inbox-entry.js';
 import { DEFAULT_LIMITS, assertMaxBytes } from './limits.js';
 import { checkTaskQuota, type QuotaResolver } from './quotas.js';
 import { pokeWakeups } from './wake-index.js';
@@ -92,6 +94,8 @@ export interface TaskRecord {
   grantRef?: string;
   /** Fencing token of the current lease. */
   leaseEpoch?: number;
+  /** What `conversation.briefing` has shown this turn, until it ends (FIX-102). */
+  briefings?: ShownBriefing[];
 }
 
 export interface StoredExecution extends ExecutionRecord {
@@ -256,16 +260,17 @@ export class TaskService {
   }
 
   /**
-   * Accept a task (see `accept`) inside an `agentropy.task.accept` span. `trace.traceparent` is an untrusted
+   * Accept a task (see `accept`) inside an `agentropy.task.accept` span. `from.traceparent` is an untrusted
    * correlation hint from ingress or the parent capability span: it is sanitized and never used for authorization.
+   * `from.entry` puts the step of an agent that delegates on record, together with the task.
    */
   async delegate<I>(
     request: DelegationRequest<I>,
     caller: TrustedPrincipal,
-    trace: { traceparent?: string } = {},
+    from: { traceparent?: string; entry?: Entry<TaskHandle> } = {},
   ): Promise<TaskHandle> {
-    const parent = sanitizeTraceparent(trace.traceparent);
-    if (trace.traceparent !== undefined && !parent)
+    const parent = sanitizeTraceparent(from.traceparent);
+    if (from.traceparent !== undefined && !parent)
       this.telemetry.count(METRICS.traceRejected, 1, { carrier: 'delegate' });
     const span = this.telemetry.startSpan(SPANS.accept, {
       kind: 'server',
@@ -283,6 +288,7 @@ export class TaskService {
         request,
         caller,
         span.traceparent ?? parent,
+        from.entry,
       );
       span.setAttributes({ 'agentropy.task.id': handle.taskId });
       return handle;
@@ -298,6 +304,7 @@ export class TaskService {
     request: DelegationRequest<I>,
     caller: TrustedPrincipal,
     traceparent: string | undefined,
+    entry: Entry<TaskHandle> | undefined,
   ): Promise<TaskHandle> {
     // 1. Authenticate.
     if (!caller?.id || !caller.tenantId)
@@ -350,11 +357,7 @@ export class TaskService {
           )
         : early;
     if (replay) {
-      if (replay.value.fingerprint !== fingerprint)
-        throw new AgentropyError(
-          'IdempotencyConflict',
-          'Idempotency key reused with a different request',
-        );
+      assertSameRequest(replay.value, fingerprint);
       return this.handleFor(replay.value.taskId);
     }
     // 5. Entity state.
@@ -534,6 +537,7 @@ export class TaskService {
           now,
           caller.tenantId,
         );
+        await entry?.add(tx, handleOf(task));
       });
     } catch (err) {
       // A concurrent duplicate won the idempotency insert: answer with its task.
@@ -553,9 +557,9 @@ export class TaskService {
           parentTaskId: request.parentTaskId ?? null,
         });
       }
-      if (winner && winner.value.fingerprint === same)
-        return this.handleFor(winner.value.taskId);
-      throw err;
+      if (!winner) throw err;
+      assertSameRequest(winner.value, same);
+      return this.handleFor(winner.value.taskId);
     }
     this.telemetry.count(METRICS.tasksAccepted, 1, {
       'agentropy.agent.id': definition.id,
@@ -1019,6 +1023,7 @@ export class TaskService {
     revision: number,
     type?: Exclude<TaskEventType, (typeof TRANSITION_EVENT_TYPES)[number]>,
     data?: unknown,
+    eventId = this.newId('event'),
   ): Promise<OutboxRecord> {
     let sequence = 0;
     if (type) {
@@ -1035,7 +1040,6 @@ export class TaskService {
           ? latest.value.sequence + 1
           : 1;
     }
-    const eventId = this.newId('event');
     const record: OutboxRecord = {
       eventId,
       type: type ?? TRANSITION_EVENT[t.status],
@@ -1066,8 +1070,12 @@ export class TaskService {
     patch: Partial<TaskRecord> = {},
   ): Promise<StoredDocument<TaskRecord>> {
     assertTransition(TASK_MACHINE, cur.value.status, to, edge);
+    const { briefings: _shown, ...value } = cur.value;
+    void _shown;
+    const briefings = await briefingsAfter(tx, cur.value, to);
     const next: TaskRecord = {
-      ...cur.value,
+      ...value,
+      ...(briefings ? { briefings } : {}),
       ...patch,
       status: to,
       updatedAt: this.o.now(),

@@ -1,4 +1,4 @@
-# Agentropy Capability Contract v1.0 — revision 16
+# Agentropy Capability Contract v1.0 — revision 17
 
 **Status:** Accepted for M1 implementation (2026-11-05). The catalog, profiles and resolver live in `packages/core`; behavior is claimed only where an executable test exists. **Errors:** [Errors v1](errors-v1.md).
 
@@ -22,6 +22,7 @@
 | 14 | 2026-11-11 | FEAT-045.1: the `memory` capability gets operation I/O and a behaviour contract — `remember` `{ key?, text, tags?, ttlMs? }` and `recall` `{ key?, tag?, query?, limit? }`, entries scoped to tenant and acting principal, bounded, retained by TTL and removed by `compact()`; see [Memory provider](#memory-provider-feat-045) |
 | 15 | 2026-11-14 | FEAT-071 (review N-23): the built-in operations that take fields declare an `inputSchema` (`delegation.delegate`, `getTask` and `cancel`, `event-handling.subscribe` and `unsubscribe`, `scheduling.nextOccurrence`, `reasoning.complete` with an integer `maxTokens` of at least 1, `tool-use.call`, `workflow.start` and `status`), and the runtime validates an invocation's input against its operation's `inputSchema` after the policy decision and before the provider runs: a malformed input fails the call with `SchemaViolation`, which is not retried. Operations that tolerate any input (and those a provider validates itself, such as `notification.notify` and `human-input.requestAction`) keep `inputSchema: true` |
 | 16 | 2026-11-20 | FIX-084: `reasoning.complete` reads each offered tool's lifecycle status as the store has it ([Tool v1](tool-v1.md) revision 8) and fails the call with `PermissionDenied` (details `status`) before the model is asked when a pinned tool is no longer `active` (suspended or revoked since acceptance, on any worker), instead of offering a tool whose call would be refused |
+| 17 | 2026-12-25 | FIX-101, FIX-102, FIX-103: a provider declares which of its operations the runtime may make again when the store was away during the call (`CapabilityProvider.repeatable`; none unless it says so, see [Calls while the store is away](#calls-while-the-store-is-away-revision-17)). `CapabilityInvocationContext` carries `activation` and `callId`; its `stepKey` and `traceparent`, which were there before, are now listed. `tool-use.call` of a tool with an effect gives the recorded output of a step that has been done, `delegation.cancel` of a cancelled child answers with the child, and an attempt that fails gives back what `conversation.briefing` marked ([Agent v1](agent-v1.md#idempotent-side-effects) revision 18). The tokens of a `reasoning.complete` are counted once, also when the store is away during the call |
 
 ## Classification
 
@@ -126,6 +127,7 @@ export interface CapabilityProvider {
   readonly id: string;
   readonly version: string;
   readonly contracts: { id: CapabilityId; version: CapabilityVersion; level?: string }[];
+  repeatable?(operation: string): boolean;        // rev 17: see "Calls while the store is away"
   invoke<I, O>(operation: string, input: I, context: CapabilityInvocationContext): Promise<O>;
 }
 
@@ -133,9 +135,13 @@ export interface CapabilityInvocationContext {
   tenantId: string;
   taskId: string;
   executionId: string;
+  activation?: number;          // rev 17: the same for every attempt at it
   principalId: string;
   delegatedAuthorityRef?: string;
   idempotencyKey?: string;      // derived by the runtime from stepKey; present for external ops
+  stepKey?: string;             // as the handler gave it
+  callId?: string;              // rev 17: names one call of the handler, also when the runtime makes it again
+  traceparent?: string;         // W3C trace context of the call; never authorization
   signal: AbortSignal;
 }
 
@@ -151,23 +157,32 @@ export interface CapabilityAccess {
 
 `supports()` from rev 1 is replaced by the static `contracts` declaration so resolution is data-driven and testable without calling the provider.
 
+### Calls while the store is away (revision 17)
+
+While the store cannot answer, the runtime makes a handler's call again, after 50 ms and then at growing intervals of at most 1 s, until the store is back or the handler's signal fires ([runtime contract](../runtime-contract.md) revision 14). It repeats the call as a whole, with the checks of the grant and of the policy, and only if
+
+- the failure is the store's own, which its adapter says with `kind: "store"` ([Errors v1](errors-v1.md#contract-error-mapping-revision-2)); and
+- the provider declares the operation `repeatable`. It promises that two calls with the same `callId`, the first of which may have got any distance, have the effect and the result of one.
+
+Any other failure goes to the handler. The built-in operations are repeatable. One that a host puts in their place with `createLocalApp({ operations })` is not, because only the host knows what it does. For the same reason `tool-use.call` does not ask a tool executor of the host's own a second time: what its `invoke` throws goes to the handler, whichever store has failed.
+
 ### Operation I/O for POC capabilities
 
 | Operation | Input | Output |
 |---|---|---|
 | `delegation.delegate` | `DelegateInput` ([Agent v1](agent-v1.md)) | `TaskHandle` |
 | `delegation.getTask` | `{ taskId }` (own children only) | `TaskSnapshot` |
-| `delegation.cancel` | `{ taskId, reason? }` | `TaskSnapshot` |
+| `delegation.cancel` | `{ taskId, reason? }` | `TaskSnapshot`, also of a child that is already cancelled (rev 17) |
 | `notification.notify` | `{ severity: "critical" \| "high" \| "normal" \| "low"; title: string; body: string; dedupeKey?: string }` | `{ entryId }` — writes an outbox `notificationCreated` event in the same transaction ([messaging](../messaging-contract.md)) |
 | `human-input.requestAction` | `{ kind, prompt, inputSchema, assignees, dueAt?, onExpiry, requiredApprovals?, allowSelfApproval? }` (last two: approvals only, rev 12) | `{ requestId, dueAt? }` |
 | `event-handling.subscribe` | `{ source: string; filter?: unknown }` | `{ subscription: string }` |
-| `conversation.briefing` | `{ sessionId, limit? }` | `{ entries: InboxEntry[]; onDemand: number }` (marks returned entries `presented`; delivery policy per [human actions](../human-actions.md#shared-effective-priority-proposed-formula); only for turns the inbox owner submitted) |
+| `conversation.briefing` | `{ sessionId, limit? }` | `{ entries: InboxEntry[]; onDemand: number }` (marks returned entries `presented`, unless the attempt fails (rev 17); delivery policy per [human actions](../human-actions.md#shared-effective-priority-proposed-formula); only for turns the inbox owner submitted) |
 | `conversation.reply` | `{ sessionId, text }` | `{ messageId }` |
 | `session-context.get` / `put` | `{ sessionId, key }` / `{ sessionId, key, value }` | `{ value? }` / `{}` |
 | `tool-use.listTools` | `{}` | `{ tools: ToolDescriptor[] }` — only the task's pinned tools ([Tool v1](tool-v1.md)) |
 | `memory.remember` | `{ key?: string; text: string; tags?: string[]; ttlMs?: number }` (a step key is required when `key` is omitted) | `{ key: string; replaced: boolean }` |
 | `memory.recall` | `{ key?: string; tag?: string; query?: string; limit?: number }` | `{ entries: { key, text, tags, rememberedAt, expiresAt? }[] }` |
-| `tool-use.call` | `{ toolId: string; input: unknown }` (step key required when the tool's `effect` is `external`) | `{ output: unknown }` via `ToolExecutor` |
+| `tool-use.call` | `{ toolId: string; input: unknown }` (step key required for every tool; a `read` tool is called each time all the same) | `{ output: unknown }` via `ToolExecutor`; the recorded output for a step with an effect that has been done (rev 17) |
 
 ### Memory provider (FEAT-045)
 

@@ -1,4 +1,4 @@
-# Agentropy Observability Contract v1 — revision 7 (traces, metrics, propagation)
+# Agentropy Observability Contract v1 — revision 8 (traces, metrics, propagation)
 
 **Status:** Accepted for M2 implementation (2026-11-05). Resolves design follow-ups D-12, D-13 and D-14 ([design follow-ups](../plans/DESIGN-FOLLOWUPS.md)). Implemented by `Telemetry` in `@agentropy/core` and the OpenTelemetry adapter `openTelemetry()` in `@agentropy/runtime`; verified by `packages/testkit/test/telemetry.test.ts` against the OpenTelemetry SDK.
 
@@ -13,6 +13,7 @@
 | 5 | 2026-11-08 | `agentropy.outbox.poisoned` counter for outbox rows given up on after `poisonAfter` failed deliveries |
 | 6 | 2026-11-14 | `agentropy.scheduler.errors` also counts a wake-up poll sweep that threw (workflow poll, remote sync, human-action expiry); the poll goes on (FIX-052) |
 | 7 | 2026-11-14 | `agentropy.audit.forward_failures` counter (attribute `agentropy.audit.type`) for audit rows the sink refused, counted per attempt (FEAT-075, review N-27); forwarding is in order and retried, so one refused row holds back the later ones, and `AuditForwarder.stuck(minAttempts)` lists it |
+| 8 | 2026-12-25 | `agentropy.scheduler.errors` also counts the failure of the store for which the runtime makes a handler's call again, once per call (FIX-103), and a call that fails after its handler has returned (FIX-104). `agentropy.capability.calls` and the span count a call once, however often it was made |
 
 ## Port (normative)
 

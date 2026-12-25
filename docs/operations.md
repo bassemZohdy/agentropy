@@ -14,7 +14,9 @@ Provide per-application context objects so registries, stores, provider clients 
 
 Maintain durable records for tasks, execution state, wake-up conditions, outbox messages and leases when durability is required. A scheduler or event source can be replaceable, but a task must survive worker restarts and duplicate triggers. Use version-based fencing for active executions, bounded retries/backoff and dead-letter or operator-visible failure handling. Side effects require idempotency keys or reconciliation; exactly-once delivery is not guaranteed simply by adopting a workflow engine.
 
-When the store cannot answer (a database restart, a failover, a network that is cut), leave the workers running. They keep the executions in their pool and the results that are already finished, and go on when the store is back; restarting them meanwhile throws that work away and uses up an attempt of each task. `/readyz` answers 503 as long as it lasts, and each worker logs its failed ticks. A worker that crashed during the outage is recovered up to one `leaseMs` later than otherwise ([runtime contract](runtime-contract.md), while the store cannot answer).
+When the store cannot answer (a database restart, a failover, a network that is cut), leave the workers running. They keep the executions in their pool, with the calls their handlers are waiting for and the results that are already finished, and go on when the store is back; restarting them meanwhile throws that work away and uses up an attempt of each task. `/readyz` answers 503 as long as it lasts, and each worker logs its failed ticks. A worker that crashed during the outage is recovered up to one `leaseMs` later than otherwise ([runtime contract](runtime-contract.md), while the store cannot answer).
+
+An error with `kind: "effect-record"` in its details, reported to `onError`, says that an agent has done something outside the store (sent a mail, started a workflow, given a peer a task) and that the store refused to note it while it took other writes, mostly because the result was too large for `statementTimeoutMs`. The details name the task, the operation and the step key, and for a peer its endpoint and task. If the task is retried, the step can be done again: look at what it did, and let the tool return a reference instead of the whole document.
 
 Cancel and instance suspend/resume must have consistent documented semantics across providers; task pause/resume is unsupported in v1 and returns `UnsupportedOperation`. Deployment change or definition version migration is controlled; never resume a checkpoint on an incompatible runtime silently.
 
@@ -24,7 +26,7 @@ Each accepted task pins its AgentDefinition/Profile and effective capability/pro
 
 ## Quarantine an agent instance
 
-There is no separate quarantine state ([ADR-0030](adr/0030-hardening-and-d24-decisions.md)). To isolate a misbehaving instance: (1) `suspendInstance` — no new tasks are accepted; (2) `revokeAuthority(grantRef)` for each grant its running tasks use — handlers get an `AuthorityExpired` abort, their next protected effect is refused and the tasks wait behind the dispatch gate (a handler that ignores the abort is fenced at `maxActivationMs`); (3) inspect `listEffects(taskId)` and the audit log (`audit:read`); (4) either `reauthorize` and `resumeInstance`, or cancel the tasks and `retireInstance`. Every step is audited.
+There is no separate quarantine state ([ADR-0030](adr/0030-hardening-and-d24-decisions.md)). To isolate a misbehaving instance: (1) `suspendInstance` — no new tasks are accepted; (2) `revokeAuthority(grantRef)` for each grant its running tasks use — handlers get an `AuthorityExpired` abort, their next protected effect is refused and the tasks wait behind the dispatch gate (a handler that ignores the abort is fenced at `maxActivationMs`); (3) inspect `listEffects(taskId)`, which names the tools whose calls had an effect, and the audit log (`audit:read`); (4) either `reauthorize` and `resumeInstance`, or cancel the tasks and `retireInstance`. Every step is audited.
 
 ## Observability
 
@@ -48,7 +50,7 @@ Trace from user request through delegation, agent instance, task, attempts, prov
 |---|---|---|
 | `tasks` | always (the system of record for `getTask`; marked `compactedAt`) | never |
 | `audit`, `auditHeads`, `auditReceipts` | governed by audit retention, holds and disposal (`auditLog.dispose`) | never by `compact` |
-| `outbox`, `wakeups`, `subscriptions`, `mailbox`, `effects`, `checkpoints`, `usage`, `humanActions`, `executions`, `pushConfigs`, `a2aHistory`, `idempotency` (delegation records) | while the task is live | rows of tasks that ended before the window (outbox: published rows only) |
+| `outbox`, `wakeups`, `subscriptions`, `mailbox`, `effects` (with the outputs of tools that have an effect), `checkpoints`, `usage`, `humanActions`, `executions`, `pushConfigs`, `a2aHistory`, `idempotency` (delegation records) | while the task is live | rows of tasks that ended before the window (outbox: published rows only) |
 | `memories` (agent memory, FEAT-045) | until the entry's TTL ends, or forever when it has none | entries past their expiry, whatever the window (`CompactionResult.memories`) |
 | `mailbox` (consumed), `inboundEvents` | inside the window | consumed rows; dedupe records older than the window (duplicate events are only detected inside it) |
 | `remoteTasks` | while non-terminal | terminal projections last observed before the window |

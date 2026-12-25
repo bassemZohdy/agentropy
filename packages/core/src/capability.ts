@@ -70,11 +70,15 @@ export interface CapabilityInvocationContext {
   tenantId: string;
   taskId: string;
   executionId: string;
+  /** Activation of the task: the same for every attempt at it, so it tells a retry from a later wake-up. */
+  activation?: number;
   principalId: string;
   delegatedAuthorityRef?: string;
   idempotencyKey?: string;
   /** The handler's step key for this effect, when it gave one (the idempotency key is derived from it). */
   stepKey?: string;
+  /** Names this one call of the handler, also when the runtime has to make it again. */
+  callId?: string;
   /** W3C traceparent of the capability span, for propagating trace context to child work (never authorization). */
   traceparent?: string;
   signal: AbortSignal;
@@ -88,6 +92,12 @@ export interface CapabilityProvider {
     version: CapabilityVersion;
     level?: string;
   }[];
+  /**
+   * Whether a call of `operation` can be made again when the runtime's store was away during it: however far it got, the
+   * two calls (same `callId`) have the effect and the result of one. The runtime then repeats it until the store is back
+   * (FIX-103). An operation not declared so fails instead, and the handler decides.
+   */
+  repeatable?(operation: string): boolean;
   invoke<I, O>(
     operation: string,
     input: I,

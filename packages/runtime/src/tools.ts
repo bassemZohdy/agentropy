@@ -25,6 +25,7 @@ import {
   type TrustedPrincipal,
   type VersionedRef,
 } from '@agentropy/core';
+import { fingerprintOf, once, type Journal } from './effects.js';
 import {
   conflicts,
   effectiveStatus,
@@ -34,6 +35,7 @@ import {
   readLifecycles,
   type LifecycleRow,
 } from './lifecycle.js';
+import { hasReason, outside } from './outage.js';
 
 export interface SecurityServices {
   pdp: PolicyDecisionPoint;
@@ -404,6 +406,9 @@ const TRANSPORT_CODES = new Set([
   'QuotaExceeded',
 ]);
 
+/** The `reason` of a call that fails because of its output: the tool has done its work. */
+const UNUSABLE_OUTPUT = 'toolOutput';
+
 export class DefaultToolExecutor implements ToolExecutor {
   constructor(private readonly o: ToolExecutorOptions) {}
 
@@ -562,7 +567,14 @@ export class DefaultToolExecutor implements ToolExecutor {
     }
     // 9. Output schema.
     if (d.outputSchema !== undefined)
-      validateAgainst(d.outputSchema, output, `${d.id} output`);
+      try {
+        validateAgainst(d.outputSchema, output, `${d.id} output`);
+      } catch (err) {
+        const { code, message, details } = err as AgentropyError;
+        throw new AgentropyError(code, message, {
+          details: { ...details, reason: UNUSABLE_OUTPUT },
+        });
+      }
     return output;
   }
 
@@ -623,10 +635,12 @@ export class DefaultToolExecutor implements ToolExecutor {
     });
     try {
       return await Promise.race([
-        provider.invoke(binding, d, input, {
-          ...ctx,
-          signal: controller.signal,
-        }),
+        outside('tool', () =>
+          provider.invoke(binding, d, input, {
+            ...ctx,
+            signal: controller.signal,
+          }),
+        ),
         timeout,
       ]);
     } catch (err) {
@@ -756,23 +770,26 @@ export class ToolUseCapability {
     private readonly executor: ToolExecutor,
     private readonly registry: InMemoryToolRegistry,
     private readonly pins: readonly ToolPin[],
+    /** Records the calls with an effect, so that each step is done once (FIX-101); without it every call is made. */
+    private readonly journal?: Journal,
   ) {}
+
+  private descriptor(p: ToolPin): ToolDescriptor | undefined {
+    return this.registry.get({ id: p.toolId, version: p.toolVersion })
+      ?.descriptor;
+  }
 
   listTools(): { tools: ToolDescriptor[] } {
     return {
       tools: this.pins
-        .map(
-          (p) =>
-            this.registry.get({ id: p.toolId, version: p.toolVersion })
-              ?.descriptor,
-        )
+        .map((p) => this.descriptor(p))
         .filter((d): d is ToolDescriptor => d !== undefined),
     };
   }
 
   async call(
     input: { toolId: string; input: unknown },
-    ctx: ToolInvocationContext & { stepKey?: string },
+    ctx: ToolInvocationContext & { stepKey?: string; activation?: number },
   ): Promise<{ output: unknown }> {
     const pin = this.pins.find((p) => p.toolId === input.toolId);
     if (!pin)
@@ -781,6 +798,54 @@ export class ToolUseCapability {
         `Tool ${input.toolId} is not pinned for this task`,
         { details: { kind: 'tool' } },
       );
-    return { output: await this.executor.invoke(pin, input.input, ctx) };
+    const { activation, ...invocation } = ctx;
+    const invoke = () => this.executor.invoke(pin, input.input, invocation);
+    const call = async () => ({
+      // What the host's own executor has done by the time it fails, and whether that can be done twice, only it knows.
+      output: await (this.executor.invoke ===
+      DefaultToolExecutor.prototype.invoke
+        ? invoke()
+        : outside('tool', invoke)),
+    });
+    // A read is made every time: it has nothing to repeat, and an earlier answer may be out of date.
+    const effect = this.descriptor(pin)?.effect ?? 'read';
+    if (
+      !this.journal ||
+      effect === 'read' ||
+      !ctx.stepKey ||
+      !ctx.idempotencyKey
+    )
+      return call();
+    const fingerprint = fingerprintOf(input.input ?? null);
+    const made = await once(
+      this.journal,
+      {
+        id: `effect:${ctx.idempotencyKey}:${pin.toolId}`,
+        key: ctx.stepKey,
+        run: ctx.signal,
+        taskId: ctx.taskId,
+        executionId: ctx.executionId,
+        operation: 'tool-use.call',
+        toolId: pin.toolId,
+        ...(activation !== undefined ? { activation } : {}),
+        ...(fingerprint !== undefined ? { fingerprint } : {}),
+      },
+      async () => {
+        try {
+          return await call();
+        } catch (err) {
+          if (!isAgentropyError(err) || !hasReason(err, UNUSABLE_OUTPUT))
+            throw err;
+          // The tool has done its work, so this is the end of the step: another call would do the work again.
+          const { code, message, details } = err;
+          return { failure: { code, message, details } };
+        }
+      },
+    );
+    if (!('failure' in made)) return made;
+    const { code, message, details } = made.failure;
+    throw new AgentropyError(code, message, {
+      ...(details ? { details } : {}),
+    });
   }
 }

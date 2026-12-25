@@ -214,7 +214,7 @@ describe('a database that cannot be reached or does not answer (FIX-093)', () =>
     expect(err).toMatchObject({
       code: 'ProviderUnavailable',
       message: 'Database unavailable (ECONNREFUSED)',
-      details: { code: 'ECONNREFUSED' },
+      details: { kind: 'store', code: 'ECONNREFUSED' },
     });
     expect(err.cause).toBe(refused); // for the operator's log; never serialized
     expect(JSON.stringify(err)).not.toContain('10.0.0.5');
@@ -222,7 +222,7 @@ describe('a database that cannot be reached or does not answer (FIX-093)', () =>
     s.reach(Object.assign(new Error('password'), { code: '28P01' }));
     expect(await failure(s.store.transaction(insert('b')))).toMatchObject({
       code: 'ProviderUnavailable',
-      details: { sqlstate: '28P01' },
+      details: { kind: 'store', sqlstate: '28P01' },
     });
     s.reach(new Error('timeout exceeded when trying to connect'));
     expect((await failure(s.store.transaction(insert('b')))).code).toBe(
@@ -246,7 +246,7 @@ describe('a database that cannot be reached or does not answer (FIX-093)', () =>
       standby = true;
       expect(await failure(s.store.transaction(insert('b')))).toMatchObject({
         code: 'ProviderUnavailable',
-        details: { sqlstate: code },
+        details: { kind: 'store', sqlstate: code },
       });
       // The service may point to another server by now, which only a new connection reaches.
       expect(s.last().destroyed).toBe(true);
@@ -275,7 +275,7 @@ describe('a database that cannot be reached or does not answer (FIX-093)', () =>
     await vi.advanceTimersByTimeAsync(200);
     expect(await pending).toMatchObject({
       code: 'ProviderUnavailable',
-      details: { reason: 'no-answer' },
+      details: { kind: 'store', reason: 'no-answer' },
     });
     vi.useRealTimers();
     expect(s.last().destroyed).toBe(true);
@@ -502,7 +502,7 @@ describe('a statement that failed decides the transaction, whatever the callback
     expect(err.code).toBe('AuditCommitUnavailable');
     expect(err.cause).toMatchObject({
       code: 'ProviderUnavailable',
-      details: { sqlstate: '53100' },
+      details: { kind: 'store', sqlstate: '53100' },
     });
     expect(String((err.cause as Error).message)).not.toContain('secret');
     await s.db.close();
@@ -518,7 +518,10 @@ describe('a statement that failed decides the transaction, whatever the callback
         return 'done';
       }),
     );
-    expect(err.code).toBe('Timeout');
+    expect(err).toMatchObject({
+      code: 'Timeout',
+      details: { kind: 'store' },
+    });
     expect(
       await s.store.transaction((tx) => tx.find('sessions', {})),
     ).toHaveLength(0);

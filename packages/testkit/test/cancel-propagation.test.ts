@@ -2,6 +2,7 @@
 // are not running end at once, a running child is asked to stop and fenced like any cancelled task, a task of another
 // parent is untouched, and a parent that completes leaves its children alone.
 import { describe, expect, it, vi } from 'vitest';
+import { AgentRuntime } from '../../runtime/src/index.js';
 import { alice, code, completes, harness } from '../../runtime/test/harness.js';
 
 type H = ReturnType<typeof harness>;
@@ -202,8 +203,8 @@ describe('no child is accepted under a parent that has ended (FIX-081)', () => {
     ).toBe('InvalidState');
   });
 
-  it('FIX-081: a handler that ignores its abort signal and delegates after its task was cancelled and fenced gets InvalidState; no child is created', async () => {
-    const h = harness({ cancelGraceMs: 20, builtin: true });
+  /** A parent whose handler ignores its signal, and delegates once `release` has been called. */
+  async function stubborn(h: H) {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let late: Promise<unknown> | undefined;
@@ -224,23 +225,62 @@ describe('no child is accepted under a parent that has ended (FIX-081)', () => {
           return { kind: 'completed', output: 'late' };
         },
       },
-      { profile: { id: 'coordinator', version: '1.0.0' } },
+      {
+        profile: { id: 'coordinator', version: '1.0.0' },
+        retryPolicy: {
+          maxAttempts: 1,
+          backoff: { initialMs: 1, maxMs: 1, multiplier: 1 },
+        },
+      },
     );
     const parent = await h.delegate((await h.instance('stubborn')).id, {}, 'p');
     await h.runtime.tick();
     expect(await status(h, parent.taskId)).toBe('running');
-    await h.tasks.cancel(parent.taskId, alice);
+    return {
+      parent,
+      /** How the late delegation ends, and the children there are afterwards. */
+      delegateLate: async () => {
+        release();
+        await vi.waitFor(() => expect(late).toBeDefined());
+        const result = await code(late!);
+        await h.runtime.idle();
+        const children = await h.store.transaction((tx) =>
+          tx.find('tasks', { where: { parentTaskId: parent.taskId } }),
+        );
+        return { result, children };
+      },
+    };
+  }
+
+  it('FIX-081, FIX-101: a handler that ignores its abort signal and delegates after its task was cancelled and fenced is refused; no child is created', async () => {
+    const h = harness({ cancelGraceMs: 20, builtin: true });
+    const s = await stubborn(h);
+    await h.tasks.cancel(s.parent.taskId, alice);
     await h.runtime.renewLeases();
     await vi.waitFor(async () =>
-      expect(await status(h, parent.taskId)).toBe('cancelled'),
+      expect(await status(h, s.parent.taskId)).toBe('cancelled'),
     );
-    release();
-    await vi.waitFor(() => expect(late).toBeDefined());
-    expect(await code(late!)).toBe('InvalidState');
-    await h.runtime.idle();
-    const children = await h.store.transaction((tx) =>
-      tx.find('tasks', { where: { parentTaskId: parent.taskId } }),
-    );
-    expect(children).toEqual([]);
+    expect(await s.delegateLate()).toEqual({
+      result: 'StaleRevision', // its activation is over, whatever it asks for
+      children: [],
+    });
+  });
+
+  it('FIX-081: so is one whose worker has stalled, and does not know yet that another one has recovered and ended the task', async () => {
+    const h = harness({ builtin: true });
+    const s = await stubborn(h);
+    const other = new AgentRuntime({
+      tasks: h.tasks,
+      implementations: h.implementations,
+      capabilityProviders: new Map(),
+      leaseMs: 1_000,
+    });
+    h.clock.advanceBy(1_001);
+    expect(await other.recoverExpiredLeases()).toBe(1);
+    expect(await status(h, s.parent.taskId)).toBe('failed');
+    expect(await s.delegateLate()).toEqual({
+      result: 'InvalidState', // read in the transaction that would insert the child
+      children: [],
+    });
   });
 });

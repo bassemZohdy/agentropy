@@ -144,7 +144,12 @@ describe('SqliteStore and the write lock of another process (FIX-089)', () => {
     for (const r of results)
       expect(r).toMatchObject({
         status: 'rejected',
-        reason: { name: 'AgentropyError', code: 'Timeout', retryable: true },
+        reason: {
+          name: 'AgentropyError',
+          code: 'Timeout',
+          retryable: true,
+          details: { kind: 'store' },
+        },
       });
     other.exec('COMMIT');
     await insert('after');
@@ -202,7 +207,7 @@ describe('SqliteStore errors (FIX-089)', () => {
     expect(err).toMatchObject({
       name: 'AgentropyError',
       code: 'Internal',
-      details: { sqliteCode: 1 },
+      details: { kind: 'store', sqliteCode: 1 },
     });
     expect(JSON.stringify(err)).not.toContain('c_tasks');
     await s.close();
@@ -269,7 +274,10 @@ describe('SqliteStore errors (FIX-089)', () => {
       }),
     ).rejects.toMatchObject({
       code: 'AuditCommitUnavailable',
-      cause: { code: 'ProviderUnavailable', details: { sqliteCode: 13 } },
+      cause: {
+        code: 'ProviderUnavailable',
+        details: { kind: 'store', sqliteCode: 13 },
+      },
     });
     await s.close();
   });
