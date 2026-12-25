@@ -789,6 +789,7 @@ describe('the endpoints the A2A provider may call (FIX-054)', () => {
             allowEndpoint: bad,
           } as never),
       ).toThrowError(expect.objectContaining({ code: 'InvalidConfiguration' }));
+    // @ts-expect-error A caller in JavaScript can leave the options out.
     expect(() => new A2ACommunicationProvider()).toThrowError(
       expect.objectContaining({ code: 'InvalidConfiguration' }),
     );

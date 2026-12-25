@@ -32,7 +32,8 @@ live('ConductorWorkflowEngine on a live server', () => {
         );
         return { status: res.status, text: async () => text };
       },
-      headers: () => (TOKEN ? { 'X-Authorization': TOKEN } : {}),
+      headers: (): Record<string, string> =>
+        TOKEN ? { 'X-Authorization': TOKEN } : {},
       idempotency,
     });
 

@@ -760,13 +760,13 @@ describe('a retention job disposing while a paged read runs (FIX-082)', () => {
     const rows = await s.rows();
     expect(rows.length).toBeGreaterThanOrEqual(12);
     // After the first page, a receipt claims rows 1..5 were disposed; none was removed.
-    const service = await tamperedAfterPages(s, 1, (tx) =>
-      tx.insert(
+    const service = await tamperedAfterPages(s, 1, async (tx) => {
+      await tx.insert(
         'auditReceipts',
         'forged',
         forgedReceipt(5, rows[4]!.value.hash),
-      ),
-    );
+      );
+    });
     expect(await code(service.exportLog('t-1', auditor))).toBe('InvalidState');
     const exported = (await s.rows())
       .filter((r) => r.value.type === 'audit.export')

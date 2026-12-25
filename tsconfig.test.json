@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"],
+    "paths": {
+      "@agentropy/core": ["./packages/core/src/index.ts"],
+      "@agentropy/runtime": ["./packages/runtime/src/index.ts"],
+      "@agentropy/store-sqlite": ["./packages/store-sqlite/src/index.ts"],
+      "@agentropy/store-postgres": ["./packages/store-postgres/src/index.ts"],
+      "@agentropy/testkit": ["./packages/testkit/src/index.ts"],
+      "@agentropy/workflow-conductor": [
+        "./packages/workflow-conductor/src/index.ts"
+      ]
+    }
+  },
+  "include": ["packages/*/test/**/*.ts", "vitest.config.ts", "vitest.setup.ts"]
+}

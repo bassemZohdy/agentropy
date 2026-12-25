@@ -7,6 +7,7 @@ import {
   BUILTIN_PROFILES,
   MemoryStore,
   isAgentropyError,
+  type AgentDefinition,
   type Store,
   type StoreTx,
   type WorkflowEngine,
@@ -108,7 +109,7 @@ function database() {
   return { store, transaction };
 }
 
-const definition = {
+const definition: AgentDefinition = {
   id: 'job',
   version: '1.0.0',
   displayName: 'job',
@@ -129,7 +130,7 @@ const definition = {
     maxAttempts: 30,
     backoff: { initialMs: 10, maxMs: 10, multiplier: 1 },
   },
-} as const;
+};
 
 /** Runs the scenario until every task has ended, at most two simulated minutes, and stops the workers. */
 async function simulate(o: Scenario, seed: number) {

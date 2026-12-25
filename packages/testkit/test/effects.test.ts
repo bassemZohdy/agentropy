@@ -5,6 +5,7 @@ import type {
   Agent,
   ToolDescriptor,
   ToolInvocationContext,
+  ToolProvider,
   TrustedPrincipal,
 } from '@agentropy/core';
 import { mkdtempSync } from 'node:fs';
@@ -150,13 +151,15 @@ describe('AC-07: external providers and declared semantics', () => {
       },
     });
     // A provider that ignores keys: every call is a new effect.
-    const plain = new (class extends DirectToolProvider {
-      override readonly id = 'plain';
-      override readonly features = {
-        ...keyed.features,
-        idempotencyKeys: false,
-      };
-    })({ pay: () => ({ paymentId: `pay-${++effects}` }) });
+    const unkeyed = new DirectToolProvider({
+      pay: () => ({ paymentId: `pay-${++effects}` }),
+    });
+    const plain: ToolProvider = {
+      id: 'plain',
+      version: unkeyed.version,
+      features: { ...unkeyed.features, idempotencyKeys: false },
+      invoke: (...call) => unkeyed.invoke(...call),
+    };
     const providers = new ToolProviderRegistry();
     providers.register(keyed);
     providers.register(plain);
