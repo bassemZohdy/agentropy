@@ -969,6 +969,7 @@ export function createLocalApp(o: LocalAppOptions): LocalApp {
           scheduler.consecutiveFailures = 0;
           delete scheduler.lastError;
         } catch (err) {
+          runtime.noteOutage(err); // the poll fails first
           scheduler.consecutiveFailures++;
           scheduler.lastError = failed(err).code;
         }

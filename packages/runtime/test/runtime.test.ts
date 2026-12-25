@@ -403,6 +403,57 @@ describe('failures stay inside the pool (FEAT-037.2)', () => {
     expect(await h.tasks.getResult(t.taskId, alice)).toEqual({ attempt: 2 });
   });
 
+  it('FIX-099: a handler that ignores the loss of its lease gives its place in the pool back after the grace period', async () => {
+    const store = sqliteTempStore();
+    const a = harness({ store, poolSize: 1, cancelGraceMs: 40 });
+    const b = harness({ store });
+    for (const h of [a, b])
+      h.define('hung', {
+        handle: async (inv) =>
+          inv.attempt === 1
+            ? new Promise<never>(() => undefined)
+            : { kind: 'completed', output: { attempt: inv.attempt } },
+      });
+    const t = await a.delegate((await a.instance('hung')).id, {}, 'k');
+    await a.runtime.tick();
+    b.clock.advanceBy(1_001); // a has not renewed its lease in time
+    await b.runtime.runUntilIdle();
+    expect(await b.tasks.getResult(t.taskId, alice)).toEqual({ attempt: 2 });
+    await a.runtime.tick(); // a hears of it and tells its handler to stop
+    expect(a.runtime.activeCount).toBe(1);
+    await vi.waitFor(() => expect(a.runtime.activeCount).toBe(0));
+    expect(await executions(a, t.taskId)).toEqual([
+      ['lost', 1, 1],
+      ['succeeded', 1, 2],
+    ]);
+  });
+
+  it('FIX-099: a handler that ignores the revocation of its authority is fenced at maxActivationMs, and the task waits for new authority', async () => {
+    const h = harness({ cancelGraceMs: 20, runtime: { maxActivationMs: 60 } });
+    h.define('hung', { handle: () => new Promise<never>(() => undefined) });
+    const t = await h.delegate((await h.instance('hung')).id, {}, 'k', {
+      ...alice,
+      delegatedAuthorityRef: 'g-1',
+    });
+    await h.runtime.tick();
+    h.grants.status.set('g-1', 'revoked');
+    expect(await h.runtime.revokeAuthority('g-1', alice.tenantId)).toEqual([
+      t.taskId,
+    ]);
+    await vi.waitFor(async () =>
+      expect(await status(h, t.taskId)).toBe('assigned'),
+    );
+    expect(h.runtime.activeCount).toBe(0);
+    await h.runtime.tick();
+    expect(
+      (await h.store.transaction((tx) => tx.get('gates', t.taskId)))?.value,
+    ).toMatchObject({ reason: 'authority-revoked' });
+    expect(await executions(h, t.taskId)).toEqual([
+      ['lost', 1, 1],
+      ['queued', 1, 2],
+    ]);
+  });
+
   it('limits validate maxActivationMs', async () => {
     const { resolveLimits } = await import('../src/limits.js');
     expect(resolveLimits().maxActivationMs).toBe(600_000);

@@ -31,6 +31,7 @@ import {
 } from '@agentropy/core';
 import { randomUUID } from 'node:crypto';
 import type { InMemoryImplementationProviderRegistry } from './implementation.js';
+import { LeaseGrace } from './lease-grace.js';
 import { DEFAULT_LIMITS } from './limits.js';
 import {
   DEFAULT_RETRY,
@@ -171,9 +172,36 @@ const sleepUnref = (ms: number) =>
 const addMs = (iso: string, ms: number) =>
   new Date(Date.parse(iso) + ms).toISOString();
 
+const hasReason = (err: AgentropyError, reason: string) =>
+  err.details?.['reason'] === reason;
+
+/**
+ * What a store reports while it cannot answer (FIX-093): out of reach, or a statement or lock that took too long; also as
+ * the reason why an audit record could not be written. A closed store is not coming back.
+ */
+const isOutage = (err: unknown): boolean =>
+  isAgentropyError(err, 'AuditCommitUnavailable')
+    ? isOutage(err.cause)
+    : (isAgentropyError(err, 'ProviderUnavailable') ||
+        isAgentropyError(err, 'Timeout')) &&
+      !hasReason(err, 'closed');
+
+/** An execution leased by this worker, with its task. */
+interface Leased {
+  exec: StoredDocument<StoredExecution>;
+  task: StoredDocument<TaskRecord>;
+}
+
 export class AgentRuntime {
   /** Executions handed over by `handOver`, whose late disposition is dropped. */
   private readonly abandoned = new Set<string>();
+  /** Executions a tick is leasing at this moment: ticks may overlap, and a lease starts one handler. */
+  private readonly taking = new Set<string>();
+  /**
+   * Executions whose lease may have been committed although the answer was lost with the connection, or may still be: they
+   * stay here until the store shows what became of them (FIX-093).
+   */
+  private readonly unconfirmed = new Set<string>();
   private readonly running = new Map<
     string,
     {
@@ -181,8 +209,12 @@ export class AgentRuntime {
       release: () => void;
       controller: AbortController;
       taskId: string;
+      /** The handler has been called and has not returned: only then is there something to fence. */
+      handling: boolean;
     }
   >();
+  /** Which expired leases of other workers are left alone after an outage; see `recoverExpiredLeases`. */
+  private readonly grace: LeaseGrace;
   private readonly o: Required<
     Omit<RuntimeOptions, 'skills' | 'relay' | 'onError'>
   > &
@@ -202,6 +234,7 @@ export class AgentRuntime {
       workerId: `worker-${randomUUID()}`,
       ...options,
     };
+    this.grace = new LeaseGrace(this.o.leaseMs);
     this.o.tasks.onCancelRequested((taskId) => {
       for (const [execId, r] of this.running)
         if (r.taskId === taskId)
@@ -215,6 +248,42 @@ export class AgentRuntime {
    */
   private guard(work: Promise<unknown>): void {
     work.catch((err: unknown) => this.report(err));
+  }
+
+  /**
+   * Repeats a store access of an execution in the pool for as long as the store cannot answer, or has given up on a
+   * conflict (FIX-093): an outage must not cost a finished result, an attempt or a fence. Reported once. Ends without a
+   * value as soon as `over()`; any other failure is the caller's.
+   */
+  private async outlast<T>(
+    access: () => Promise<T>,
+    over: () => boolean,
+  ): Promise<T | undefined> {
+    const longest = Math.min(1_000, this.o.leaseMs / 4);
+    for (let tries = 0; !over(); tries++) {
+      try {
+        return await access();
+      } catch (err) {
+        const conflict =
+          isAgentropyError(err, 'StaleRevision') &&
+          hasReason(err, 'serialization');
+        if (!conflict && !isOutage(err)) throw err;
+        this.noteOutage(err);
+        if (tries === 0) this.report(err);
+      }
+      await new Promise((r) =>
+        setTimeout(r, Math.min(50 * 2 ** tries, longest)),
+      );
+    }
+    return undefined;
+  }
+
+  /**
+   * Takes note that the store failed this worker, for `recoverExpiredLeases`. `tick()` and `renewLeases()` do so
+   * themselves; a loop calls it when it failed before it got to its tick.
+   */
+  noteOutage(err: unknown): void {
+    if (isOutage(err)) this.grace.outage();
   }
 
   /** Counts and reports a failure the host contains (see `onError`). */
@@ -239,11 +308,21 @@ export class AgentRuntime {
 
   /** Recover expired leases, then lease due executions up to the free pool capacity. Returns how many started. */
   async tick(): Promise<number> {
+    try {
+      return await this.dispatch();
+    } catch (err) {
+      this.noteOutage(err);
+      throw err;
+    }
+  }
+
+  private async dispatch(): Promise<number> {
     await this.renewLeases();
+    const confirmed = await this.startUnconfirmed();
     await this.recoverExpiredLeases();
     await this.o.relay?.drain();
     const free = this.o.poolSize - this.running.size;
-    if (free <= 0) return 0;
+    if (free <= 0) return confirmed;
     const now = this.now();
     // Only what is due, from the `runAt` index (a backlog of retries waiting out their backoff costs nothing).
     const due = fairOrder(
@@ -274,42 +353,106 @@ export class AgentRuntime {
           ? this.o.tasks.o.quotas?.(tenant)?.maxConcurrentExecutions
           : undefined;
       if (cap !== undefined && (busy.get(tenant!) ?? 0) >= cap) continue;
-      let leased: Awaited<ReturnType<typeof this.lease>>;
       try {
-        const admission = await this.admit(e);
-        if (!admission) continue;
-        leased = await this.lease(e.id, admission);
+        const taken = await this.take(e.id, async () => {
+          const admission = await this.admit(e);
+          return admission && this.lease(e.id, admission);
+        });
+        if (!taken) continue;
       } catch (err) {
         // A failed audit intent aborts the gate or lease transaction: nothing is dispatched; retried next tick.
+        this.noteOutage(err);
         if (isAgentropyError(err, 'AuditCommitUnavailable')) continue;
         throw err;
       }
-      if (!leased) continue;
       if (tenant) busy.set(tenant, (busy.get(tenant) ?? 0) + 1);
-      const controller = new AbortController();
-      let release!: () => void;
-      const done = new Promise<void>((r) => (release = r));
-      this.running.set(e.id, {
-        done,
-        release,
-        controller,
-        taskId: leased.task.id,
-      });
-      // An activation that outlives maxActivationMs is aborted, then fenced if it ignores the signal.
-      const limit = setTimeout(
-        () => this.guard(this.timeoutRunning(e.id, controller)),
-        this.o.maxActivationMs,
-      );
-      limit.unref();
-      void this.execute(leased.exec, leased.task, controller)
-        .catch((err: unknown) => this.report(err))
-        .finally(() => {
-          clearTimeout(limit);
-          this.forget(e.id);
-        });
       started++;
     }
+    return confirmed + started;
+  }
+
+  /** Starts what `lease` returns, unless the execution runs already or an overlapping tick is at it. */
+  private async take(
+    executionId: string,
+    lease: () => Promise<Leased | undefined>,
+  ): Promise<boolean> {
+    if (this.running.has(executionId) || this.taking.has(executionId))
+      return false;
+    this.taking.add(executionId);
+    try {
+      const leased = await lease();
+      if (leased) this.start(leased);
+      return leased !== undefined;
+    } catch (err) {
+      if (isOutage(err)) this.unconfirmed.add(executionId);
+      throw err;
+    } finally {
+      this.taking.delete(executionId);
+    }
+  }
+
+  /** Runs a leased execution in the pool. */
+  private start({ exec, task }: Leased): void {
+    this.unconfirmed.delete(exec.id);
+    const controller = new AbortController();
+    let release!: () => void;
+    const done = new Promise<void>((r) => (release = r));
+    this.running.set(exec.id, {
+      done,
+      release,
+      controller,
+      taskId: task.id,
+      handling: false,
+    });
+    void this.execute(exec, task, controller)
+      .catch((err: unknown) => this.report(err))
+      .finally(() => this.forget(exec.id));
+  }
+
+  /** Starts the executions whose lease was committed although the answer was lost. Returns how many. */
+  private async startUnconfirmed(): Promise<number> {
+    let started = 0;
+    for (const id of this.unconfirmed) {
+      let inDoubt = true;
+      const lease = () =>
+        this.store.transaction(async (tx) => {
+          const e = await tx.get<StoredExecution>('executions', id);
+          inDoubt = e?.value.state === 'queued'; // the commit may still be on its way
+          return e && this.adopt(tx, e);
+        });
+      if (await this.take(id, lease)) started++;
+      if (!inDoubt) this.unconfirmed.delete(id);
+    }
     return started;
+  }
+
+  /**
+   * Takes on an execution whose lease turns out to have been committed: no handler has seen it, so it runs as the
+   * attempt it is instead of being recovered as lost when the lease runs out (FIX-093). If the task has been cancelled
+   * since, it ends here.
+   */
+  private async adopt(
+    tx: StoreTx,
+    e: StoredDocument<StoredExecution>,
+  ): Promise<Leased | undefined> {
+    if (
+      e.value.state !== 'running' ||
+      e.value.workerId !== this.o.workerId ||
+      !this.unconfirmed.has(e.id)
+    )
+      return undefined;
+    const task = (await tx.get<TaskRecord>('tasks', e.value.taskId))!;
+    if (task.value.cancelRequestedAt) {
+      await this.lose(tx, e);
+      return undefined;
+    }
+    const exec = await tx.update<StoredExecution>(
+      'executions',
+      e.id,
+      e.revision,
+      { ...e.value, leaseExpiresAt: addMs(this.now(), this.o.leaseMs) },
+    );
+    return { exec, task };
   }
 
   /**
@@ -322,7 +465,7 @@ export class AgentRuntime {
     const ids = [...this.running.keys()];
     const cancelled: string[] = [];
     const fenced: string[] = [];
-    const renewed = await this.store.transaction(async (tx) => {
+    const renewal = this.store.transaction(async (tx) => {
       cancelled.length = fenced.length = 0;
       let n = 0;
       for (const id of ids) {
@@ -343,12 +486,18 @@ export class AgentRuntime {
       }
       return n;
     });
-    for (const id of fenced)
-      this.running
-        .get(id)
-        ?.controller.abort(
-          new AgentropyError('StaleRevision', 'Execution lease was lost'),
-        );
+    const renewed = await renewal.catch((err: unknown) => {
+      this.noteOutage(err); // a heartbeat runs beside the ticks
+      throw err;
+    });
+    for (const id of fenced) {
+      const r = this.running.get(id);
+      if (!r || r.controller.signal.aborted) continue;
+      r.controller.abort(
+        new AgentropyError('StaleRevision', 'Execution lease was lost'),
+      );
+      this.guard(this.fence(id));
+    }
     for (const id of cancelled) {
       const r = this.running.get(id);
       if (r && !r.controller.signal.aborted)
@@ -396,7 +545,8 @@ export class AgentRuntime {
    * Hands this worker's running executions over (FEAT-072): signal every handler to stop, expire the leases now so any
    * other worker recovers them at its next tick (E8, then the task's retry policy) instead of after `leaseMs`, and
    * drop them from the pool. What a handler returns after this is discarded. For a worker that is about to exit, once
-   * its heartbeat has stopped; returns how many executions were handed over.
+   * its heartbeat has stopped; returns how many executions were handed over. While the store cannot answer, none is: the
+   * failure is reported and the leases run out by themselves.
    */
   async handOver(): Promise<number> {
     const ids = [...this.running.keys()];
@@ -412,21 +562,27 @@ export class AgentRuntime {
           ),
         );
     }
-    await this.store.transaction(async (tx) => {
-      for (const id of ids) {
-        const e = await tx.get<StoredExecution>('executions', id);
-        if (
-          e?.value.state === 'running' &&
-          e.value.workerId === this.o.workerId
-        )
-          await tx.update<StoredExecution>('executions', e.id, e.revision, {
-            ...e.value,
-            leaseExpiresAt: this.now(),
-          });
-      }
-    });
+    let handedOver = ids.length;
+    try {
+      await this.store.transaction(async (tx) => {
+        for (const id of ids) {
+          const e = await tx.get<StoredExecution>('executions', id);
+          if (
+            e?.value.state === 'running' &&
+            e.value.workerId === this.o.workerId
+          )
+            await tx.update<StoredExecution>('executions', e.id, e.revision, {
+              ...e.value,
+              leaseExpiresAt: this.now(),
+            });
+        }
+      });
+    } catch (err) {
+      handedOver = 0;
+      this.report(err);
+    }
     for (const id of ids) this.forget(id);
-    return ids.length;
+    return handedOver;
   }
 
   /** Drop an execution from the pool (settled, or fenced after a cancel grace period). */
@@ -625,15 +781,11 @@ export class AgentRuntime {
   private async lease(
     executionId: string,
     admission: Admission,
-  ): Promise<
-    | {
-        exec: StoredDocument<StoredExecution>;
-        task: StoredDocument<TaskRecord>;
-      }
-    | undefined
-  > {
+  ): Promise<Leased | undefined> {
     return this.store.transaction(async (tx) => {
       const e = await tx.get<StoredExecution>('executions', executionId);
+      // An earlier lease whose answer was lost may be committed only now, while this one waits for the row.
+      if (e?.value.state === 'running') return this.adopt(tx, e);
       if (!e || e.value.state !== 'queued') return undefined;
       const t = (await tx.get<TaskRecord>('tasks', e.value.taskId))!;
       if (t.value.status !== 'assigned') return undefined;
@@ -705,7 +857,12 @@ export class AgentRuntime {
         t.snapshot.implementation.providerVersion,
       );
       const agent = provider.createAgent(t.snapshot.implementation);
-      const resumed = await this.resumeState(t.taskId, exec.value.trigger);
+      const loaded = await this.outlast(
+        () => this.resumeState(t.taskId, exec.value.activation),
+        () => controller.signal.aborted,
+      );
+      controller.signal.throwIfAborted(); // cancelled, revoked or fenced before the handler was called
+      const resumed = loaded!;
       const { wakeReason, causeTraceparent } = resumed;
       codecVersion = agent.checkpointCodec?.version ?? 1;
       const checkpoint = decodeCheckpoint(
@@ -738,9 +895,9 @@ export class AgentRuntime {
         ...(checkpoint !== undefined ? { checkpoint } : {}),
         ...(wakeReason ? { wakeReason } : {}),
       };
-      disposition = await agent.handle(
-        invocation,
-        this.context(t, exec, controller, span.traceparent),
+      const context = this.context(t, exec, controller, span.traceparent);
+      disposition = await this.handle(exec.id, controller, () =>
+        agent.handle(invocation, context),
       );
       // Validate a wake-up request before it reaches the transition transaction (invalid → non-retryable failure).
       if (disposition.kind === 'waiting') {
@@ -823,35 +980,69 @@ export class AgentRuntime {
     await this.settle(exec, disposition, codecVersion);
   }
 
+  /** Calls the handler, for at most `maxActivationMs`: then it is aborted, and fenced if it ignores the signal. */
+  private async handle<T>(
+    executionId: string,
+    controller: AbortController,
+    call: () => Promise<T>,
+  ): Promise<T> {
+    const entry = this.running.get(executionId);
+    const limit = setTimeout(
+      () => this.guard(this.timeoutRunning(executionId, controller)),
+      this.o.maxActivationMs,
+    );
+    limit.unref();
+    if (entry) entry.handling = true;
+    try {
+      return await call();
+    } finally {
+      if (entry) entry.handling = false;
+      clearTimeout(limit);
+    }
+  }
+
   /**
-   * Writes the disposition, retrying a store failure a few times. A fenced (stale-epoch) write is expected after lease
-   * loss, cancel grace expiry or a timeout fence: the result is discarded. If the store stays down the failure is
-   * reported and the execution is left to lease expiry, which recovers it (E8, then retry or failure) once the
-   * store is back; the pool and its other executions carry on (FEAT-037.2).
+   * Writes the disposition. While the store cannot answer, it is kept and written once the store can (FIX-093); its place
+   * in the pool stays taken, and a renewal of the lease comes with the first tick or heartbeat that gets through. Any
+   * other store failure is retried a few times, then reported, and the execution is left to lease expiry, which
+   * recovers it (E8, then retry or failure); the pool and its other executions carry on (FEAT-037.2). A fenced
+   * (stale-epoch) write is expected after lease loss, cancel grace expiry or a timeout fence, and when the answer to
+   * an earlier try was lost: there is nothing left to write.
    */
   private async settle(
     exec: StoredDocument<StoredExecution>,
     d: AgentDisposition<unknown> | { kind: 'threw'; error: AgentropyError },
     codecVersion: number,
   ): Promise<void> {
-    // Handed over at shutdown: the execution now belongs to whichever worker recovers its lease.
-    if (this.abandoned.delete(exec.id)) return;
     const attempts = 3;
     for (let attempt = 1; ; attempt++) {
       try {
-        await this.applyDisposition(exec, d, codecVersion);
-        return;
+        await this.outlast(
+          () => this.applyDisposition(exec, d, codecVersion),
+          // Handed over at shutdown: the execution now belongs to whichever worker recovers its lease.
+          () => this.abandoned.has(exec.id),
+        );
+        break;
       } catch (err) {
-        if (isAgentropyError(err, 'StaleRevision')) return;
-        if (attempt >= attempts) return this.report(err);
+        if (isAgentropyError(err, 'StaleRevision') && hasReason(err, 'fenced'))
+          break;
+        if (attempt >= attempts) {
+          this.report(err);
+          break;
+        }
         await new Promise((r) => setTimeout(r, 50 * attempt));
       }
     }
+    this.abandoned.delete(exec.id);
   }
 
+  /**
+   * The checkpoint, and what woke the task: every attempt of an activation gets both (FIX-095). The registration that
+   * fired is kept until the task waits again.
+   */
   private async resumeState(
     taskId: string,
-    trigger: AgentInvocation['trigger'],
+    activation: number,
   ): Promise<{
     checkpoint?: unknown;
     checkpointVersion?: number;
@@ -869,7 +1060,7 @@ export class AgentRuntime {
             checkpointVersion: cp.value.version ?? 1,
           }
         : {};
-      if (trigger !== 'resume') return stored;
+      if (activation === 1) return stored; // nothing has woken it yet
       const fired = (
         await tx.find<WakeupRecord>('wakeups', {
           where: { taskId, status: 'fired' },
@@ -1094,91 +1285,104 @@ export class AgentRuntime {
     });
   }
 
-  /** E8 for executions whose lease expired (crashed worker); the task retries (T6) or fails (T8). */
+  /**
+   * E8 for executions whose lease expired (crashed worker); the task retries (T6) or fails (T8). After an outage this
+   * worker has seen, the leases of other workers are left alone for one more `leaseMs` ({@link LeaseGrace}). A lease under
+   * its own `workerId` that it is not running is its own from before a restart: nobody will renew that one.
+   */
   async recoverExpiredLeases(): Promise<number> {
     const now = this.now();
-    return this.store.transaction(async (tx) => {
+    let look!: ReturnType<LeaseGrace['look']>;
+    const recovered = await this.store.transaction(async (tx) => {
       let recovered = 0;
+      look = this.grace.look(Date.parse(now));
       for (const state of ['leased', 'running'] as const) {
         for (const e of await tx.find<StoredExecution>('executions', {
           where: { state },
         })) {
+          const until = e.value.leaseExpiresAt;
+          if (!until) continue;
+          // Asked first: a look has to take in every lease of another worker, also one that is passed over anyway.
+          const spared =
+            e.value.workerId !== this.o.workerId && look.spares(e.id, until);
           if (
-            !e.value.leaseExpiresAt ||
-            e.value.leaseExpiresAt > now ||
-            this.running.has(e.id)
+            spared ||
+            until > now ||
+            this.running.has(e.id) ||
+            this.taking.has(e.id) ||
+            this.unconfirmed.has(e.id)
           )
             continue;
-          assertTransition(EXECUTION_MACHINE, state, 'lost', 'E8');
-          await tx.update<StoredExecution>('executions', e.id, e.revision, {
-            ...e.value,
-            state: 'lost',
-            endedAt: now,
-          });
-          const cur = (await tx.get<TaskRecord>('tasks', e.value.taskId))!;
-          if (cur.value.status !== 'running') continue;
-          recovered++;
-          if (cur.value.cancelRequestedAt) {
-            await this.o.tasks.terminate(tx, cur, 'cancelled', 'T11', {
-              code: 'Cancelled',
-              message: 'cancelled',
-            });
-          } else if (
-            cur.value.attempt <
-            (cur.value.retryPolicy ?? DEFAULT_RETRY).maxAttempts
-          ) {
-            const next = await this.o.tasks.transition(
-              tx,
-              cur,
-              'assigned',
-              'T6',
-              { attempt: cur.value.attempt + 1 },
-            );
-            await this.o.tasks.queueExecution(
-              tx,
-              cur.id,
-              cur.value.activation,
-              next.value.attempt,
-              'retry',
-              now,
-            );
-          } else {
-            await this.o.tasks.terminate(tx, cur, 'failed', 'T8', {
-              code: 'Internal',
-              message: 'Lease lost and attempts exhausted',
-            });
-          }
+          if (await this.lose(tx, e)) recovered++;
         }
       }
       return recovered;
     });
+    look.done();
+    return recovered;
+  }
+
+  /**
+   * E8, by the task's retry policy: the task retries (T6), fails (T8) or, if that has been asked for, is cancelled (T11).
+   * Returns whether the task was still running.
+   */
+  private async lose(
+    tx: StoreTx,
+    e: StoredDocument<StoredExecution>,
+  ): Promise<boolean> {
+    const now = this.now();
+    assertTransition(EXECUTION_MACHINE, e.value.state, 'lost', 'E8');
+    await tx.update<StoredExecution>('executions', e.id, e.revision, {
+      ...e.value,
+      state: 'lost',
+      endedAt: now,
+    });
+    const cur = (await tx.get<TaskRecord>('tasks', e.value.taskId))!;
+    if (cur.value.status !== 'running') return false;
+    if (cur.value.cancelRequestedAt) {
+      await this.o.tasks.terminate(tx, cur, 'cancelled', 'T11', {
+        code: 'Cancelled',
+        message: 'cancelled',
+      });
+    } else if (
+      cur.value.attempt < (cur.value.retryPolicy ?? DEFAULT_RETRY).maxAttempts
+    ) {
+      const next = await this.o.tasks.transition(tx, cur, 'assigned', 'T6', {
+        attempt: cur.value.attempt + 1,
+      });
+      await this.o.tasks.queueExecution(
+        tx,
+        cur.id,
+        cur.value.activation,
+        next.value.attempt,
+        'retry',
+        now,
+      );
+    } else {
+      await this.o.tasks.terminate(tx, cur, 'failed', 'T8', {
+        code: 'Internal',
+        message: 'Lease lost and attempts exhausted',
+      });
+    }
+    return true;
   }
 
   /**
    * maxActivationMs elapsed (FEAT-037.2): abort the handler with `Timeout`; if it has not returned after the grace
-   * period, fence it as a lost lease — its lease is set to expire now and the next recovery applies E8 and the
-   * task's retry policy (T6, or T8 when attempts are exhausted). Its late result is discarded by the fence.
+   * period, fence it as a lost lease (E8, then the task's retry policy). Its late result is discarded. So is that of a
+   * handler that has been told to stop before, when its authority was revoked, and did not (FIX-099).
    */
   private async timeoutRunning(
     executionId: string,
     controller: AbortController,
   ): Promise<void> {
-    if (controller.signal.aborted) return;
     controller.abort(
       new AgentropyError('Timeout', 'Activation exceeded maxActivationMs'),
     );
-    await sleepUnref(this.o.cancelGraceMs);
-    if (!this.running.has(executionId)) return;
-    await this.store.transaction(async (tx) => {
+    await this.fence(executionId, async (tx) => {
       const e = await tx.get<StoredExecution>('executions', executionId);
-      if (e?.value.state === 'running')
-        await tx.update<StoredExecution>('executions', e.id, e.revision, {
-          ...e.value,
-          leaseExpiresAt: this.now(),
-        });
+      if (e?.value.state === 'running') await this.lose(tx, e);
     });
-    this.forget(executionId);
-    await this.recoverExpiredLeases();
   }
 
   /** Cooperative cancel: fire AbortSignal; if the handler has not returned after the grace period, fence it (E8 + T11). */
@@ -1189,9 +1393,7 @@ export class AgentRuntime {
     controller.abort(
       new AgentropyError('TaskCancelled', 'Task cancellation requested'),
     );
-    await sleepUnref(this.o.cancelGraceMs);
-    if (!this.running.has(executionId)) return;
-    await this.store.transaction(async (tx) => {
+    await this.fence(executionId, async (tx) => {
       const e = await tx.get<StoredExecution>('executions', executionId);
       if (!e || e.value.state !== 'running') return;
       assertTransition(EXECUTION_MACHINE, 'running', 'lost', 'E8');
@@ -1207,7 +1409,25 @@ export class AgentRuntime {
           message: 'cancel grace period expired',
         });
     });
-    this.forget(executionId); // the late result, if any, is fenced by applyDisposition
+  }
+
+  /**
+   * Gives an aborted handler its grace period and then, if it still has not returned, takes the execution away from it
+   * with `write`, unless its lease is lost already, and frees its place in the pool; a late result is fenced by
+   * `applyDisposition`. A handler that has returned is not fenced, also not while its result waits for the store.
+   */
+  private async fence(
+    executionId: string,
+    write?: (tx: StoreTx) => Promise<void>,
+  ): Promise<void> {
+    const hangs = () => this.running.get(executionId)?.handling === true;
+    await sleepUnref(this.o.cancelGraceMs);
+    if (write)
+      await this.outlast(
+        () => this.store.transaction(write),
+        () => !hangs(),
+      );
+    if (hangs()) this.forget(executionId);
   }
 
   /** Keep only the last N terminal executions of a task (R-37). */

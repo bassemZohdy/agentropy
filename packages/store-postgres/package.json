@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "@agentropy/testkit": "workspace:*",
-    "@electric-sql/pglite": "0.6.3",
+    "@electric-sql/pglite": "0.6.4",
     "@types/pg": "^8.23.1",
     "pg": "^8.23.1"
   }

@@ -19,20 +19,20 @@ References in the repository: `docs/operations.md`, `docs/runtime-contract.md`, 
 | Answer | Meaning | Look at |
 |---|---|---|
 | 200 `ready` | Store answers a transaction and the scheduler is healthy | If tasks still stall, see "A task does not progress" |
-| 503 `store-unavailable` | The store failed a probe transaction | Database reachability, credentials, disk. PostgreSQL timeouts show as `Timeout` |
+| 503 `store-unavailable` | The store failed a probe transaction. Workers keep their running work and finished results until it answers | Database reachability, credentials, disk. PostgreSQL timeouts show as `Timeout` |
 | 503 `scheduler-stalled` | Three failed ticks in a row, or no good tick for 30 s | stderr (each failed tick is logged), the counter `agentropy.scheduler.errors`. The loop keeps running and recovers once the store does |
 | 503 `shutting-down` | SIGTERM received | Normal during a rollout |
 | 200 with `outboxStuck` | A failing consumer is holding back outbox rows | `OutboxRelay.stuck()` lists the rows. `agentropy.outbox.failures` counts failed deliveries. `AGENTROPY_OUTBOX_POISON_AFTER` gives up on a row after N failures and counts it in `agentropy.outbox.poisoned`, at the price of event order |
 
-`/healthz` only says the process is alive. Do not restart a pod for `scheduler-stalled` before checking the store, because a restart does not fix a store outage.
+`/healthz` only says the process is alive. Do not restart a pod for `scheduler-stalled` before checking the store. A restart does not fix a store outage, and it throws away the finished results the worker is keeping for the store.
 
 ## A task does not progress
 
 1. `getTask` shows the status. `waiting` means a wake-up condition has not fired. Check the timer, the event subscription, the child task or the pending human action.
 2. A `waiting` task past its deadline fails with `Timeout`. `budget.maxActivations` exhaustion fails with `BudgetExceeded`.
 3. A task behind the dispatch gate is waiting for a re-authorization (`agentropy.dispatch.gated`, `agentropy.gate.reason`).
-4. After a worker crash, work resumes within `leaseMs` (default 60 s) plus one scheduler interval. Measured recovery is about a second after lease expiry. Lower `leaseMs` for faster detection.
-5. A handler that ignores its abort signal is fenced by `limits.maxActivationMs` (10 min) and the task fails with `Timeout`.
+4. After a worker crash, work resumes within `leaseMs` (default 60 s) plus one scheduler interval. Measured recovery is about a second after lease expiry. Lower `leaseMs` for faster detection. After a store outage the other workers wait one more `leaseMs` before they take over an expired lease, because its owner could not renew it either.
+5. A handler that runs longer than `limits.maxActivationMs` (10 min) gets an abort with `Timeout`. If it ignores that for `limits.cancelGraceMs` (30 s) it is fenced: the attempt is lost, and the task retries, or fails when its attempts are used up.
 6. Retries: unclassified errors and `Internal` are retried with bounded backoff. Conflicts beyond the retry bound fail with `StaleRevision` and never leave a partial write.
 
 ## Quarantine a misbehaving instance
@@ -40,7 +40,7 @@ References in the repository: `docs/operations.md`, `docs/runtime-contract.md`, 
 There is no separate quarantine state (ADR-0030). In order:
 
 1. `suspendInstance`: no new tasks are accepted.
-2. `revokeAuthority(grantRef)` for each grant its running tasks use. Handlers get an `AuthorityExpired` abort, their next protected effect is refused and the tasks wait behind the gate.
+2. `revokeAuthority(grantRef)` for each grant its running tasks use. Handlers get an `AuthorityExpired` abort, their next protected effect is refused and the tasks wait behind the gate. A handler that ignores the abort is fenced as in point 5 above.
 3. Inspect `listEffects(taskId)` and the audit log (`audit:read`).
 4. Either `reauthorize` and `resumeInstance`, or cancel the tasks and `retireInstance`.
 
@@ -65,7 +65,7 @@ Prompts, personal data and credentials are redacted from telemetry by design. Do
 
 ## SLOs
 
-`docs/slo.md` lists the accepted targets, with an SQLite table and a PostgreSQL table. The PostgreSQL latency figures scale with the database round trip (an acceptance is about 36 sequential statements), so measure on your own network:
+`docs/slo.md` lists the accepted targets, with an SQLite table and a PostgreSQL table. The PostgreSQL latency figures scale with the database round trip (an acceptance takes about 10 round trips), so measure on your own network:
 
 Run the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, with its output shown. Set the environment variable `AGENTROPY_PG_URL` to your PostgreSQL address for the PostgreSQL table.
 
