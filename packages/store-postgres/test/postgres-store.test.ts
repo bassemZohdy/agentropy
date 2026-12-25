@@ -311,6 +311,33 @@ describe('PostgresStore', () => {
     await db.close();
   });
 
+  it('sends 250 writes at a time, and nothing twice (FIX-112)', async () => {
+    const { db, sent, client } = traced();
+    const s = new PostgresStore({ client });
+    const statements = async (n: number) => {
+      await s.transaction((tx) => tx.find('tasks', {}));
+      sent.length = 0;
+      await s.transaction(async (tx) => {
+        for (let i = 0; i < n; i++)
+          await tx.insert('tasks', `${n}-${i}`, { status: 'created' });
+      });
+      return sent.length - 2; // without BEGIN and COMMIT
+    };
+    // The last statement also draws the seqs, alone when nothing is left to send.
+    expect(await statements(249)).toBe(1);
+    expect(await statements(250)).toBe(2);
+    expect(await statements(600)).toBe(3);
+    // Writing one row again and again is one write.
+    sent.length = 0;
+    await s.transaction(async (tx) => {
+      let d = await tx.insert('tasks', 'one', { n: 0 });
+      for (let n = 1; n < 600; n++)
+        d = await tx.update('tasks', 'one', d.revision, { n });
+    });
+    expect(sent).toHaveLength(3);
+    await db.close();
+  });
+
   it('a buffered write that loses fails the transaction and leaves nothing behind (FEAT-032.2)', async () => {
     const s = new PostgresStore({ client: new PGlite(), ownsConnection: true });
     await s.transaction((tx) => tx.insert('tasks', 'taken', { status: 'x' }));
