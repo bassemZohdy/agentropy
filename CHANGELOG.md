@@ -4,6 +4,25 @@ Newest first: what changed since the last release is under `[Unreleased]`, and e
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-26
+
+This release is mostly about failures: what happens to work in progress when the database restarts, when a process dies, or when an attempt is retried.
+
+- **Database outages:** a restart or failover of PostgreSQL no longer ends worker processes, loses finished results or uses up attempts (FIX-093, FIX-103, FIX-116, FIX-118).
+- **Retries:** what an agent has done is not done again by a later attempt, tool calls included (FIX-101).
+- **PostgreSQL:** parallel delegations no longer fail, and a connection pooler in transaction mode works (FIX-094, FIX-096).
+- **New:** agents can delete what they have stored in memory (`memory.forget`, FEAT-110), the sample host delegates to other A2A runtimes and notifies its callers (FEAT-111, FEAT-117), and the host image is published for arm64 too (TASK-119).
+
+**Look at these before you upgrade:**
+
+- A step key names one effect of a task. An agent that calls a tool with the same key at every activation now gets the first output each time, and another input under a used key fails `IdempotencyConflict`; put `wakeReason.eventId` or `invocation.activation` into the key, or register a tool that only reads as `read` (FIX-101).
+- Outputs of tool calls are kept in the store until the task is compacted, so a tool should not return secrets (FIX-101).
+- A policy that allows all of `memory:` now allows deletion too, and one that lists permissions has to allow `memory:forget` (FEAT-110).
+- A deployment with several A2A peers should give each a credential of its own, by the new `audience` of the `CredentialProvider` (FEAT-111).
+- A store adapter of your own has new conformance tests to pass (FIX-094, FIX-106, FIX-112).
+
+The schema of the databases is unchanged.
+
 ### Added
 
 - **FEAT-117** (feature): The sample host can send push notifications to the callers of its A2A endpoint. Ref: packages/examples/src/host.ts. Validated: `pnpm exec vitest run packages/examples/test/host.test.ts`. Docs: updated docs/deployment.md, docs/security/threat-model.md, docs/contracts/communication-v1.md (revision 21), the `agentropy-a2a` skill. Notes: off by default. `AGENTROPY_A2A_WEBHOOKS` lists the origins that a webhook may have, and `AGENTROPY_A2A_WEBHOOK_KEY` encrypts the tokens that callers register (AES-256-GCM), which are kept in the database. Tried with the built host as a process: a webhook elsewhere is refused, notifications go on after a restart, and no token is readable in the database file. Not done: the list holds for all callers alike, and a change of the key gives up the webhooks registered before.
@@ -14,6 +33,7 @@ Newest first: what changed since the last release is under `[Unreleased]`, and e
 
 ### Changed
 
+- **TASK-119** (chore): Release 0.1.1, and the host image is published for arm64 as well as amd64. Ref: docs/release.md. Validated: `node scripts/check-deploy.mjs`, `node scripts/check-pack.mjs`. Docs: updated docs/release.md, docs/deployment.md, docs/compatibility.md, docs/conformance-kit.md, plugins/agentropy/skills/agentropy-deploy/SKILL.md (plugin 0.1.7). Notes: the release workflow builds each image on a runner of its own kind, without emulation, and tags it by version and architecture (`0.1.1-amd64`, `0.1.1-arm64`). The version itself names an index over both, from which a client takes its own. All three are signed and carry their SBOMs and provenance, so a deployment can go on pinning and verifying the one digest that the version names. The steps were run as they are written against a local registry, on both image stores of Docker, with a key instead of the keyless identity. Databases on SQLite and PostgreSQL 16 that 0.1.0 from npm had written, with finished, waiting and queued tasks, were opened with the packed 0.1.1: every task ended with the right result, and 0.1.0 could read them again afterwards. Not done: the workflow itself runs only on a tag, so GHCR, the keyless signatures and the provenance of the index are first used by the release.
 - **TASK-115** (test): CI builds and runs the host image on arm64 as well. Ref: .github/workflows/ci.yml. Validated: `node scripts/check-deploy.mjs`, the `image (arm64)` job. Docs: updated docs/compatibility.md, docs/deployment.md, docs/release.md. Notes: each architecture has a runner of its own kind, without emulation, and the same steps: SBOM, a read-only run as the image user and as an arbitrary UID, and two replicas on PostgreSQL with A2A across them. `check-deploy.mjs` holds both. The SBOM artifacts are now `sbom-image-amd64` and `sbom-image-arm64`. Not done: the release still publishes an amd64 image only.
 - **TASK-114** (test): The PostgreSQL server suite also runs through a connection pooler in transaction mode. Ref: scripts/pooler-test.mjs. Validated: `node scripts/pooler-test.mjs` with `AGENTROPY_PG_URL`. Docs: updated CONTRIBUTING.md, docs/compatibility.md, docs/conformance-kit.md. Notes: FIX-096 was found by hand, because nothing in CI ran a pooler. The script starts PgBouncer with 4 connections to the server, fewer than the suite opens, so statements of one client move between connections. With the session lock from before FIX-096 put back, the suite passes on the server and fails through the pooler. It takes about 12 s, in the `postgres` job. Not done: other poolers; PgBouncer's statement mode, which has no transactions.
 - **TASK-113** (test): A test run removes the files it has created. Ref: vitest.global.ts. Validated: `pnpm exec vitest run packages/store-sqlite`, `node scripts/check-pack.mjs`. Docs: updated CONTRIBUTING.md. Notes: the tests left every database they made in the temporary folder of the system, 1.4 GB in a full run, and over 20,000 folders and 58 GB on a machine that ran them for a day, until its disk was full. A run now has one folder, which is removed at the end, also when tests fail or the run is interrupted; `AGENTROPY_KEEP_TEST_FILES=1` keeps it for a look at a database. Not done: a run that is killed (`SIGKILL`) leaves its folder, `agentropy-tests-*`.

@@ -25,7 +25,7 @@ defineWorkflowEngineConformance({ describe, it, expect }, 'my-engine', () => ({
 
 A suite cannot take your database away, so test yourself how a `Store` adapter reports that: `ProviderUnavailable` or `Timeout`, with `kind: "store"` in the details ([Errors v1](contracts/errors-v1.md)). Without the `kind` a worker still keeps finished results until the store is back, but the calls of its handlers fail instead of waiting.
 
-`@agentropy/testkit` is on npm (0.1.0) and carries the suites. Provider authors can depend on it or copy the suite files.
+`@agentropy/testkit` is on npm and carries the suites. Provider authors can depend on it or copy the suite files.
 
 ## Second workflow adapter: Conductor
 

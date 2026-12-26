@@ -1,6 +1,6 @@
 {
   "name": "@agentropy/store-postgres",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agentropy Store adapter for PostgreSQL on a driver-neutral client port.",
   "license": "Apache-2.0",
   "repository": {

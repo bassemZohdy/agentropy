@@ -4,7 +4,8 @@ name: release
 #   1. verifies the repository (tag = package versions, audit, pnpm check, check-pack),
 #   2. publishes the libraries with npm trusted publishing (GitHub OIDC) and provenance under the `next` dist-tag,
 #   3. publishes the host image to GHCR tagged by version and addressed by digest, signed with cosign (keyless) with
-#      the SBOM and build provenance attached as attestations,
+#      the SBOM and build provenance attached as attestations: one image per architecture, each built on a runner of its
+#      own kind as in CI, and one index over both, which the version names (TASK-119),
 #   4. creates the GitHub release from CHANGELOG.md with the SBOMs attached.
 # Nothing here runs until the owner has created the npm organization and the trusted publishers (docs/release.md,
 # TASK-043.3). There is no long-lived npm token; check-deploy holds these rules.
@@ -112,12 +113,23 @@ jobs:
   image:
     timeout-minutes: 30
     needs: verify
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
       id-token: write # keyless cosign signing and build provenance
       attestations: write
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Image name and version
@@ -131,32 +143,35 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-      - name: Build and push (tagged by version, never latest)
+      - name: Build and push (tagged by version and architecture, never latest)
         id: push
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          docker build -f deploy/Dockerfile -t "${IMAGE}:${VERSION}" .
-          docker push "${IMAGE}:${VERSION}"
-          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${VERSION}")"
+          # Without buildx's own provenance the pushed digest is the image itself and not an index around it.
+          docker build --provenance=false -f deploy/Dockerfile -t "${IMAGE}:${VERSION}-${ARCH}" .
+          test "$(docker inspect -f '{{.Architecture}}' "${IMAGE}:${VERSION}-${ARCH}")" = "$ARCH"
+          docker push "${IMAGE}:${VERSION}-${ARCH}"
+          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${VERSION}-${ARCH}")"
           echo "ref=${ref}" >> "$GITHUB_OUTPUT"
           echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+          mkdir -p sbom
+          echo "$ref" > "sbom/${ARCH}.ref"
       - name: Image SBOM (CycloneDX) with syft
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          mkdir -p sbom
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/sbom:/out" anchore/syft:v1.57.0@sha256:3c70e6d5979364cefdc22b51617a78fd264574d3bd6b4f84a351204147025e2a "${IMAGE}:${VERSION}" -o cyclonedx-json=/out/host-image.cdx.json
-          test -s sbom/host-image.cdx.json
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/sbom:/out" anchore/syft:v1.57.0@sha256:3c70e6d5979364cefdc22b51617a78fd264574d3bd6b4f84a351204147025e2a "${IMAGE}:${VERSION}-${ARCH}" -o "cyclonedx-json=/out/host-image-${ARCH}.cdx.json"
+          test -s "sbom/host-image-${ARCH}.cdx.json"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the image digest and attach the SBOM
         env:
           REF: ${{ steps.push.outputs.ref }}
         run: |
           cosign sign --yes "$REF"
-          cosign attest --yes --type cyclonedx --predicate sbom/host-image.cdx.json "$REF"
+          cosign attest --yes --type cyclonedx --predicate "sbom/host-image-${ARCH}.cdx.json" "$REF"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.meta.outputs.image }}
@@ -164,12 +179,68 @@ jobs:
           push-to-registry: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-image
-          path: sbom/host-image.cdx.json
+          name: sbom-image-${{ matrix.arch }}
+          path: sbom/
+
+  image-index:
+    # The version names an index, from which a client takes the image of its own architecture. A deployment pins the
+    # digest of the index, so that one is signed too, and carries the SBOMs of both images and a provenance.
+    timeout-minutes: 15
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless cosign signing and build provenance
+      attestations: write
+    steps:
+      - name: Image name and version
+        id: meta
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=ghcr.io/${owner}/agentropy-host" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: sbom
+          pattern: sbom-image-*
+          merge-multiple: true
+      - name: Push the index over both images (tagged by version, never latest)
+        id: index
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          docker buildx imagetools create -t "${IMAGE}:${VERSION}" "$(cat sbom/amd64.ref)" "$(cat sbom/arm64.ref)"
+          docker buildx imagetools inspect --raw "${IMAGE}:${VERSION}" > index.json
+          test "$(jq -r '[.manifests[].platform | .os + "/" + .architecture] | sort | join(" ")' index.json)" = "linux/amd64 linux/arm64"
+          digest="sha256:$(sha256sum index.json | cut -d ' ' -f 1)"
+          docker buildx imagetools inspect "${IMAGE}@${digest}"
+          echo "ref=${IMAGE}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the index digest and attach both SBOMs
+        env:
+          REF: ${{ steps.index.outputs.ref }}
+        run: |
+          cosign sign --yes "$REF"
+          for arch in amd64 arm64; do
+            cosign attest --yes --type cyclonedx --predicate "sbom/host-image-${arch}.cdx.json" "$REF"
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
 
   release:
     timeout-minutes: 15
-    needs: [publish, image]
+    needs: [publish, image-index]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -178,6 +249,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: sbom
+          pattern: sbom-*
           merge-multiple: true
       - name: Release notes from CHANGELOG.md
         run: |

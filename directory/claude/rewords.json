@@ -63,8 +63,8 @@
    "- Latency scales with the round trip to the database. Measure on your own network by running the benchmark test `packages/testkit/test/benchmarks.test.ts` with the workspace's vitest, and compare against `docs/slo.md`."
   ],
   [
-   "Mirror the image, its signature and attestations together. Each release publishes it as `ghcr.io/bassemzohdy/agentropy-host:<version>` (linux/amd64, never `latest`), so use that digest or build from source. `docs/release.md` covers SBOMs, cosign signing, provenance and how to verify them.",
-   "Mirror the image, its signature and attestations together. Each release publishes it (linux/amd64) under the name in `docs/deployment.md`, so use that digest or build from source. `docs/release.md` covers SBOMs, cosign signing, provenance and how to verify them."
+   "Mirror the image, its signature and attestations together. Each release publishes it as `ghcr.io/bassemzohdy/agentropy-host:<version>` (linux/amd64 and, since 0.1.1, linux/arm64; never `latest`), so use that digest or build from source. `docs/release.md` covers SBOMs, cosign signing, provenance and how to verify them.",
+   "Mirror the image, its signature and attestations together. Each release publishes it (linux/amd64 and, since 0.1.1, linux/arm64) under the name in `docs/deployment.md`, so use that digest or build from source. `docs/release.md` covers SBOMs, cosign signing, provenance and how to verify them."
   ]
  ],
  "skills/agentropy-operate/SKILL.md": [

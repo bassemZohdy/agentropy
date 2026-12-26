@@ -381,6 +381,24 @@ if (release) {
     );
   if (/NPM_TOKEN|NODE_AUTH_TOKEN/.test(release))
     fail('release.yml: no long-lived npm token, use trusted publishing');
+  // TASK-119: what a version names runs on both architectures, and the release waits for it.
+  const jobs = YAML.parse(release).jobs ?? {};
+  const built = (jobs.image?.strategy?.matrix?.include ?? []).map(
+    (m) => m.arch,
+  );
+  for (const arch of ['amd64', 'arm64'])
+    if (!built.includes(arch))
+      fail(`release.yml: the image job must publish the image for ${arch}`);
+  if (
+    !(jobs['image-index']?.steps ?? []).some((s) =>
+      /docker buildx imagetools create -t "\$\{IMAGE\}:\$\{VERSION\}"/.test(
+        s.run ?? '',
+      ),
+    )
+  )
+    fail('release.yml: the version must name an index over both images');
+  if (!jobs.release?.needs?.includes('image-index'))
+    fail('release.yml: the GitHub release must wait for the image index');
   if (/:latest\b/.test(release))
     fail('release.yml: never tag the image latest');
 }
