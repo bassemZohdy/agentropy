@@ -276,6 +276,19 @@ for (const needle of [
 ])
   if (!kindSmoke.includes(needle))
     fail(`deploy/kind-smoke.sh must exercise: ${needle}`);
+// TASK-114: the PostgreSQL server suite also runs through a pooler in transaction mode, which is where a lock or a
+// setting that outlives its transaction shows (FIX-096).
+if (!/^\s+node scripts\/pooler-test\.mjs$/m.test(ci))
+  fail(
+    'ci.yml: the PostgreSQL suite through a pooler (node scripts/pooler-test.mjs) is missing',
+  );
+// TASK-115: the host image is built and run on both architectures.
+const imageArchs = (ciYaml.jobs?.image?.strategy?.matrix?.include ?? []).map(
+  (m) => m.arch,
+);
+for (const arch of ['amd64', 'arm64'])
+  if (!imageArchs.includes(arch))
+    fail(`ci.yml: the image job must build and run the image on ${arch}`);
 // FEAT-044.4: the Python-SDK interop test has its own CI job, with the virtualenv created by the test itself.
 if (
   !ci.includes(

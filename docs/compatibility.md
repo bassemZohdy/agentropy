@@ -17,7 +17,7 @@
 |---|---|---|---|---|
 | `MemoryStore` | — | none | 1 | Tested: Store conformance |
 | `SqliteStore` (`node:sqlite`) | SQLite bundled with Node | durable-execution | several processes on one host (one writer at a time; the others wait up to `lockTimeoutMs`, 30 s by default) | Tested: conformance, crash mid-transaction, three worker processes, a write lock held by another process, a full disk |
-| `PostgresStore` | PostgreSQL 17 server via node-postgres 8.23; PostgreSQL 19.0 via PGlite 0.6.4; other servers supporting `SERIALIZABLE`, advisory locks and `COLLATE "C"` are expected to work | durable-execution | many | Tested: Store conformance, contention, connections the server ends, a worker that falls silent in a transaction, and benchmarks on a PostgreSQL 17 server in CI (`postgres` job) and locally; PGlite in the offline suite; the server suite also passed through PgBouncer 1.22 in transaction mode (by hand, 2026-12-24; an offline test checks that every statement belongs to a transaction). Throughput grows with workers since FEAT-032.3 and FEAT-032.5 ([server benchmarks](review/2026-11-06-postgres-server-benchmarks.md)) |
+| `PostgresStore` | PostgreSQL 17 server via node-postgres 8.23; PostgreSQL 19.0 via PGlite 0.6.4; other servers supporting `SERIALIZABLE`, advisory locks and `COLLATE "C"` are expected to work | durable-execution | many | Tested: Store conformance, contention, connections the server ends, a worker that falls silent in a transaction, and benchmarks on a PostgreSQL 17 server in CI (`postgres` job) and locally; PGlite in the offline suite; the server suite also runs through PgBouncer in transaction mode, in CI and with `node scripts/pooler-test.mjs`. Throughput grows with workers since FEAT-032.3 and FEAT-032.5 ([server benchmarks](review/2026-11-06-postgres-server-benchmarks.md)) |
 
 ## Protocols and providers
 
@@ -35,7 +35,7 @@
 
 | Target | Version | How verified |
 |---|---|---|
-| Container image | OCI, non-root UID 1001, group 0 | Tested: CI builds it and runs it read-only, without capabilities, as UID 1001 and as an arbitrary UID |
+| Container image | OCI, non-root UID 1001, group 0 | Tested: CI builds it on amd64 and arm64 and runs it there read-only, without capabilities, as UID 1001 and as an arbitrary UID, on SQLite and on PostgreSQL. The published image is amd64 only |
 | Kubernetes | `apps/v1`, `networking.k8s.io/v1`, Pod Security "restricted" | Checked: `scripts/check-deploy.mjs`; applied to a live kind cluster in CI (`deploy/kind-smoke.sh`: readiness, A2A through the Service, rolling restart, pod loss) |
 | OpenShift | 4.x with `restricted-v2` SCC | Checked as above; arbitrary-UID behaviour tested in the container smoke test; not run on an OpenShift cluster |
 | Air-gapped | offline install from mirrored image and pnpm store | Documented ([deployment guide](deployment.md)); the test suite runs with the network blocked |

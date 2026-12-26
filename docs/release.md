@@ -30,7 +30,7 @@ Each library is ESM-only (`"type": "module"`), needs Node.js 24 or newer (`engin
 ## Software bill of materials (TASK-030.2)
 
 - **Packages.** `node scripts/sbom.mjs` writes one CycloneDX 1.5 JSON document per library to `sbom/` (gitignored), plus `host-app.cdx.json` for the application layer of the host image. Each one lists every production dependency the package installs (transitively, as resolved by the lockfile) with version, purl, license and the dependency graph. The output has no timestamp or random serial number, so the same lockfile gives the same files. CI uploads them as the `sbom-packages` artifact.
-- **Image.** The CI `image` job scans the built host image with syft (pinned by digest) into `host-image.cdx.json`, covering the Debian packages of the digest-pinned base image as well as the application, and uploads it as the `sbom-image` artifact.
+- **Image.** The CI `image` job scans the built host image of each architecture with syft (pinned by digest) into `host-image.cdx.json`, covering the Debian packages of the digest-pinned base image as well as the application, and uploads it as the `sbom-image-amd64` or `sbom-image-arm64` artifact.
 
 ## Signing and provenance plan
 

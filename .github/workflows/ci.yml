@@ -136,13 +136,28 @@ jobs:
       - run: pnpm build
       - name: Store conformance on PostgreSQL server
         run: pnpm exec vitest run packages/store-postgres/test/postgres-server.test.ts
+      - name: The same suite through PgBouncer in transaction mode (TASK-114)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pgbouncer
+          node scripts/pooler-test.mjs
       - name: Benchmarks including PostgreSQL server ([bench] lines)
         run: pnpm exec vitest run packages/testkit/test/benchmarks.test.ts
 
   image:
-    # FEAT-028.8: build the host image and smoke-test it the way Kubernetes/OpenShift run it.
+    # FEAT-028.8: build the host image and smoke-test it the way Kubernetes/OpenShift run it, on both architectures,
+    # each on a runner of its own kind, without emulation (TASK-115).
     timeout-minutes: 30
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     services:
       # FEAT-041.4: the PostgreSQL mode of the image runs against a real server (two replicas, one database).
       postgres:
@@ -156,7 +171,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build image
-        run: docker build -f deploy/Dockerfile -t agentropy-host:ci .
+        run: |
+          docker build -f deploy/Dockerfile -t agentropy-host:ci .
+          test "$(docker inspect -f '{{.Architecture}}' agentropy-host:ci)" = "${{ matrix.arch }}"
       - name: Image SBOM (CycloneDX, OS and application packages) with syft (TASK-030.2)
         run: |
           mkdir -p sbom
@@ -164,7 +181,7 @@ jobs:
           test -s sbom/host-image.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-image
+          name: sbom-image-${{ matrix.arch }}
           path: sbom/host-image.cdx.json
       - name: Run as the image user (read-only root, no capabilities)
         run: |
