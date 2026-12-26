@@ -362,6 +362,27 @@ interface MayDrop {
   removeListener?(event: 'error', listener: (err: unknown) => void): unknown;
 }
 
+const guarded = new WeakSet<object>();
+
+/**
+ * node-postgres' pool stops listening to a new connection just before it hands it over, and the promise it answers with
+ * is read a moment later. If the server lets a client in and shuts down at once, both can arrive together, and the
+ * `error` between the two finds no listener, which ends the process (FIX-118). So each new connection has one for that
+ * moment. The error itself needs no handling here: the connection takes no statement any more, and the first one fails.
+ */
+function guardHandOver(pool: PgPool): void {
+  const { on } = pool as {
+    on?: (event: 'connect', listener: (client: MayDrop) => void) => unknown;
+  };
+  if (typeof on !== 'function' || guarded.has(pool)) return;
+  guarded.add(pool);
+  on.call(pool, 'connect', (client) => {
+    const ignore = () => undefined;
+    client.on?.('error', ignore);
+    setImmediate(() => client.removeListener?.('error', ignore));
+  });
+}
+
 /** PostgreSQL store. Durable when the database is; HA is the database's concern (ADR-0028). */
 export class PostgresStore implements Store {
   readonly durability = 'durable-execution' as const;
@@ -455,6 +476,7 @@ export class PostgresStore implements Store {
         `Invalid schema name ${this.schema}`,
       );
     this.maxRetries = o.maxRetries ?? 32;
+    if (o.pool) guardHandOver(o.pool);
   }
 
   private t(c: CollectionName) {

@@ -3,7 +3,10 @@
 // node-postgres': event emitters that emit `error` when they drop and then take no further query.
 import { PGlite } from '@electric-sql/pglite';
 import { AgentropyError, type StoreTx } from '@agentropy/core';
+import { allowNetwork } from '@agentropy/testkit';
 import { EventEmitter } from 'node:events';
+import { createServer, type AddressInfo } from 'node:net';
+import pg from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PostgresStore,
@@ -232,6 +235,64 @@ describe('a connection that drops while a transaction holds it (FIX-093)', () =>
     ).toBe(own);
     expect(s.last().destroyed).toBe(false);
     await s.db.close();
+  });
+});
+
+describe('a connection that drops while the pool hands it over (FIX-118)', () => {
+  /** A message of the PostgreSQL protocol: its type, its length and its body. */
+  const message = (type: string, body: Buffer) => {
+    const head = Buffer.alloc(5);
+    head.write(type);
+    head.writeInt32BE(body.length + 4, 1);
+    return Buffer.concat([head, body]);
+  };
+
+  it('fails that transaction, not the process, with node-postgres and its pool', async () => {
+    // A server that shuts down as soon as a client is let in: both messages arrive together.
+    const server = createServer((socket) => {
+      socket.on('error', () => undefined);
+      socket.once('data', () =>
+        socket.end(
+          Buffer.concat([
+            message('R', Buffer.alloc(4)), // AuthenticationOk
+            message('Z', Buffer.from('I')), // ReadyForQuery
+            message('E', Buffer.from('SFATAL\0C57P01\0Mshutting down\0\0')),
+          ]),
+        ),
+      );
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address() as AddressInfo;
+    const block = allowNetwork([`127.0.0.1:${port}`]);
+    const pool = new pg.Pool({ host: '127.0.0.1', port, user: 'u' });
+    pool.on('error', () => undefined);
+    const clients: EventEmitter[] = [];
+    pool.on('connect', (client) => void clients.push(client));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => void unhandled.push(err);
+    process.on('uncaughtException', onUnhandled);
+    try {
+      // Two stores on one pool: they share its connections, and leave nothing on them.
+      for (const schema of ['a', 'b']) {
+        const store = new PostgresStore({
+          pool: pool as unknown as PgPool,
+          schema,
+        });
+        await expect(store.transaction(insert('x'))).rejects.toMatchObject({
+          code: 'ProviderUnavailable',
+          details: { kind: 'store' },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      expect(clients).toHaveLength(2);
+      expect(pool.totalCount).toBe(0);
+    } finally {
+      process.off('uncaughtException', onUnhandled);
+      await pool.end();
+      block();
+      server.close();
+    }
   });
 });
 
