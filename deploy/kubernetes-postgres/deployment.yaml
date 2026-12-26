@@ -67,6 +67,20 @@ spec:
                   name: agentropy-a2a
                   key: pushSecret
                   optional: true
+            # Origins that the callers' webhooks may have (key `webhooks`), and the key that encrypts the tokens they
+            # register (key `webhookKey`). They need egress to the webhooks.
+            - name: AGENTROPY_A2A_WEBHOOKS
+              valueFrom:
+                secretKeyRef:
+                  name: agentropy-a2a
+                  key: webhooks
+                  optional: true
+            - name: AGENTROPY_A2A_WEBHOOK_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentropy-a2a
+                  key: webhookKey
+                  optional: true
             - name: AGENTROPY_TENANT
               valueFrom:
                 configMapKeyRef:

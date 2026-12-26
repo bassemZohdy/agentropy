@@ -51,7 +51,7 @@ Rules that matter:
 
 **Receiving them from a peer.** Without push, a remote result is found by polling, within 30 s. Pass `push: { publicUrl, secret }` to `A2ACommunicationProvider` and mount `createA2APushReceiver({ secret, refresh: (id) => app.refreshRemote(id) })` on the host. A notification only makes the runtime ask the peer for that task; its body is never used. The sample host does it with `AGENTROPY_A2A_PUSH_SECRET` (at least 32 bytes) and `AGENTROPY_PUBLIC_URL`.
 
-**Sending them to callers** (`createA2AServer(target, { push })`; the sample host does not). Push configs are stored durably with their secrets sealed (`A2ASecretSealer`), resumed on start and released on delete. A webhook attempt aborts after `push.timeoutMs`, and redirects are not followed. With several servers resuming push, a webhook can see an update twice, so receivers must be idempotent.
+**Sending them to callers** (`createA2AServer(target, { push })`, then `resumePush()` at start; the sample host does it with `AGENTROPY_A2A_WEBHOOKS`, the allowed origins, and `AGENTROPY_A2A_WEBHOOK_KEY`, at least 32 bytes). Push configs are stored durably with their secrets sealed (`A2ASecretSealer`), resumed on start and released on delete. A webhook attempt aborts after `push.timeoutMs`, and redirects are not followed. With several servers resuming push, a webhook can see an update twice, so receivers must be idempotent.
 
 ## Not implemented
 

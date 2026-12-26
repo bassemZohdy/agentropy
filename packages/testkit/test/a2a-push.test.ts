@@ -2,11 +2,12 @@
 // StreamResponse updates, the SSRF guard (allow-list, https, no embedded credentials, no redirects), header
 // injection, principal scoping, write-only credentials, retries and quotas.
 import {
+  AgentropyError,
   BUILTIN_PROFILES,
   type AgentDefinition,
   type TrustedPrincipal,
 } from '@agentropy/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   a2aAgentCard,
   createA2AServer,
@@ -524,6 +525,95 @@ describe('A2A push notifications, durable (FEAT-034.3)', () => {
       task: { status: { state: string } };
     };
     expect(body.task.status.state).toBe('TASK_STATE_COMPLETED');
+  });
+
+  it('FIX-116: a store that fails for a moment does not end the delivery', async () => {
+    const store = sqliteTempStore();
+    const { app, server, hook } = await serverOn(store);
+    const taskId = await send(server, 'm-1');
+    await rpc(server, 'CreateTaskPushNotificationConfig', {
+      taskId,
+      id: 'cfg-1',
+      url: HOOK,
+      token: 'tok-123',
+    });
+    const transaction = store.transaction.bind(store);
+    let refused = 0;
+    store.transaction = async () => {
+      refused++;
+      throw new AgentropyError('ProviderUnavailable', 'Database error', {
+        details: { kind: 'store' },
+      });
+    };
+    await vi.waitFor(() => expect(refused).toBeGreaterThan(0), 5_000);
+    await new Promise((r) => setTimeout(r, 50));
+    store.transaction = transaction;
+    await app.runUntilIdle();
+    await server.pushIdle();
+    const last = hook.deliveries.at(-1)!.init;
+    expect(last.body).toContain('TASK_STATE_COMPLETED');
+    expect(last.headers['x-a2a-notification-token']).toBe('tok-123');
+  });
+
+  it('FIX-116: a stored config that cannot be opened, as after a change of the key, does not keep the others from being resumed, and can be replaced', async () => {
+    const store = sqliteTempStore();
+    const one = await serverOn(store);
+    const tokens = ['old-0', 'tok-1', 'old-2', 'old-3'];
+    const tasks: string[] = [];
+    const register = (
+      server: A2AServer,
+      i: number,
+      id: string,
+      token: string,
+    ) =>
+      rpc(server, 'CreateTaskPushNotificationConfig', {
+        taskId: tasks[i],
+        id,
+        url: HOOK,
+        token,
+      });
+    for (const [i, token] of tokens.entries()) {
+      tasks.push(await send(one.server, `m-${i}`));
+      await register(one.server, i, `cfg-${i}`, token);
+    }
+    const errors: unknown[] = [];
+    const two = await serverOn(store, {
+      sealer: {
+        seal: sealer.seal,
+        open: async (s) => {
+          const plain = await sealer.open(s);
+          if (plain.startsWith('old'))
+            throw new Error('sealed with another key');
+          return plain;
+        },
+      },
+      onDeliveryError: (e) => errors.push(e),
+    });
+    expect(await two.server.resumePush()).toBe(4);
+    // The caller registers its webhook again, under the same ID or another one.
+    for (const [i, id] of [
+      [2, 'cfg-2'],
+      [3, 'cfg-new'],
+    ] as const)
+      expect(
+        (await register(two.server, i, id, `tok-${i}`)).body.error,
+      ).toBeUndefined();
+    await two.app.runUntilIdle();
+    await two.server.pushIdle();
+    expect(
+      new Set(
+        two.hook.deliveries
+          .filter((d) => d.init.body.includes('TASK_STATE_COMPLETED'))
+          .map((d) => d.init.headers['x-a2a-notification-token']),
+      ),
+    ).toEqual(new Set(['tok-1', 'tok-2', 'tok-3']));
+    expect(errors).toHaveLength(2);
+    expect(errors).toEqual(
+      expect.arrayContaining([
+        { taskId: tasks[0], configId: 'cfg-0' },
+        { taskId: tasks[3], configId: 'cfg-3' },
+      ]),
+    );
   });
 
   it('without a sealer, configs with secrets are refused; configs without secrets are stored', async () => {

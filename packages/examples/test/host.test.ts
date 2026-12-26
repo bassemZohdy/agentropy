@@ -32,6 +32,7 @@ import {
   AllowListPolicy,
   a2aPeers,
   a2aEndpoint,
+  a2aWebhooks,
   bearerTokens,
   defineAgents,
   healthHandler,
@@ -44,6 +45,7 @@ import {
   shutdownHost,
   startCompaction,
   telemetryFromEnv,
+  webhookSealer,
 } from '../src/host.js';
 
 function call(
@@ -930,6 +932,208 @@ describe('A2A peers of the host (FEAT-111)', () => {
     expect(logged.map((l) => JSON.parse(l) as unknown)).toEqual([
       { level: 'error', event: 'a2a.push', code: 'NoCompatibleRoute' },
     ]);
+  });
+});
+
+describe('push notifications to the callers of the host (FEAT-117)', () => {
+  const KEY = 'a-key-to-seal-with-of-at-least-32-bytes';
+  const ok = {
+    AGENTROPY_A2A_TOKENS: 's3cret=peer-a,other=peer-b',
+    AGENTROPY_A2A_WEBHOOKS: 'https://a.example, https://b.example:8443/',
+    AGENTROPY_A2A_WEBHOOK_KEY: KEY,
+  };
+
+  it('is off without webhooks, and refuses settings that are not valid without repeating them', async () => {
+    expect(a2aWebhooks({})).toBeUndefined();
+    expect(a2aWebhooks({ AGENTROPY_A2A_WEBHOOKS: ' , ' })).toBeUndefined();
+    const bad: Record<string, string | undefined>[] = [
+      ...[
+        'hush.example',
+        'ftp://hush.example',
+        'https://hush.example/hook',
+        'https://u:hush@a.example',
+        'https://a.example?hush',
+        '*',
+        'https://a.example,hush',
+      ].map((webhooks) => ({ ...ok, AGENTROPY_A2A_WEBHOOKS: webhooks })),
+      { ...ok, AGENTROPY_A2A_WEBHOOKS: undefined },
+      { ...ok, AGENTROPY_A2A_TOKENS: undefined },
+      { ...ok, AGENTROPY_A2A_WEBHOOK_KEY: undefined },
+      { ...ok, AGENTROPY_A2A_WEBHOOK_KEY: 'hush' },
+    ];
+    for (const env of bad) {
+      let refused: unknown;
+      try {
+        a2aWebhooks(env);
+      } catch (err) {
+        refused = err;
+      }
+      expect(refused, JSON.stringify(env)).toMatchObject({
+        code: 'InvalidConfiguration',
+      });
+      expect(String(refused)).not.toContain('hush');
+      // Checked with the other settings, before a store is opened.
+      await expect(
+        main({ ...env, AGENTROPY_DB: '/nonexistent/x.db' }),
+      ).rejects.toMatchObject({ code: 'InvalidConfiguration' });
+    }
+  });
+
+  it('allows the listed origins only, each with its scheme and port', () => {
+    const allowed = (url: string, webhooks = ok.AGENTROPY_A2A_WEBHOOKS) =>
+      a2aWebhooks({ ...ok, AGENTROPY_A2A_WEBHOOKS: webhooks })!.allowUrl(
+        new URL(url),
+      );
+    expect(allowed('https://a.example/any/path?q')).toBe(true);
+    expect(allowed('https://b.example:8443/x')).toBe(true);
+    for (const other of [
+      'http://a.example/',
+      'https://a.example:444/',
+      'https://b.example/',
+      'https://a.example.evil.example/',
+      'https://sub.a.example/',
+      'http://169.254.169.254/',
+    ])
+      expect(allowed(other), other).toBe(false);
+    expect(allowed('http://a.example/', 'http://a.example')).toBe(true);
+  });
+
+  it('seals each secret differently, and opens it with the same key and unchanged only', async () => {
+    const sealer = webhookSealer(KEY);
+    const one = await sealer.seal('tok-ä');
+    expect(await sealer.seal('tok-ä')).not.toBe(one);
+    expect(one).not.toContain('tok');
+    expect(await webhookSealer(KEY).open(one)).toBe('tok-ä');
+    await expect(webhookSealer(`${KEY}!`).open(one)).rejects.toThrow();
+    const changed =
+      one.slice(0, -2) + (one.at(-2) === 'A' ? 'B' : 'A') + one.at(-1);
+    await expect(sealer.open(changed)).rejects.toThrow();
+    await expect(sealer.open('v1.')).rejects.toThrow();
+  });
+
+  it('tells a caller over HTTP that its task is done, also when the host has restarted meanwhile', async () => {
+    const received: { token: unknown; body: string }[] = [];
+    const listen = async (
+      serve: (req: IncomingMessage, res: ServerResponse) => unknown,
+    ) => {
+      const server = createServer((req, res) => void serve(req, res));
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      const { port } = server.address() as AddressInfo;
+      const block = allowNetwork([`127.0.0.1:${port}`]);
+      return {
+        url: `http://127.0.0.1:${port}`,
+        close: () => {
+          block();
+          server.closeAllConnections();
+          server.close();
+        },
+      };
+    };
+    const hook = await listen(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += String(chunk);
+      received.push({ token: req.headers['x-a2a-notification-token'], body });
+      res.writeHead(204).end();
+    });
+    const env = { ...ok, AGENTROPY_A2A_WEBHOOKS: hook.url };
+    const path = join(mkdtempSync(join(tmpdir(), 'host-hooks-')), 'a.db');
+    /** A host process: the app on the shared database, and its A2A endpoint behind HTTP. */
+    const start = async () => {
+      const app = createLocalApp({
+        store: new SqliteStore({ path }),
+        pdp: new AllowListPolicy(
+          'agent:create,agent:share,delegation:delegate,task:dispatch,capability:notification:use',
+        ),
+        profiles: BUILTIN_PROFILES,
+      });
+      defineAgents(app);
+      const webhooks = a2aWebhooks(env)!;
+      const a2a = await a2aEndpoint(app, env, {
+        ...webhooks,
+        fetch: async (url, init) => ({
+          status: (await httpFetch(url, init)).status,
+        }),
+      });
+      const http = await listen(
+        hostRequestListener(a2a, healthHandler(app, { shuttingDown: false })),
+      );
+      const rpc = async (method: string, params: unknown) => {
+        const res = await httpFetch(`${http.url}/a2a`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'a2a-version': '1.0',
+            authorization: 'Bearer s3cret',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+          redirect: 'manual',
+        });
+        return (await res.json()) as {
+          result?: { task?: { id: string } };
+          error?: { code: number; message: string };
+        };
+      };
+      return { app, http, rpc };
+    };
+    const first = await start();
+    let second: Awaited<ReturnType<typeof start>> | undefined;
+    try {
+      const card = await httpFetch(
+        `${first.http.url}/.well-known/agent-card.json`,
+        { method: 'GET', headers: {}, body: '', redirect: 'manual' },
+      );
+      expect(await card.json()).toMatchObject({
+        capabilities: { pushNotifications: true },
+      });
+      const ask = async (messageId: string) =>
+        (
+          await first.rpc('SendMessage', {
+            message: {
+              role: 'ROLE_USER',
+              messageId,
+              parts: [{ text: messageId }],
+            },
+          })
+        ).result!.task!.id;
+      const register = (taskId: string, url: string, token: string) =>
+        first.rpc('CreateTaskPushNotificationConfig', { taskId, url, token });
+
+      const now = await ask('now');
+      expect(
+        (await register(now, 'http://127.0.0.1:1/', 'tok-0')).error?.message,
+      ).toMatch(/not allowed/i);
+      expect(
+        (await register(now, `${hook.url}/a`, 'tok-1')).error,
+      ).toBeUndefined();
+      await first.app.runUntilIdle();
+      const done = (token: string) =>
+        received.some(
+          (r) => r.token === token && r.body.includes('TASK_STATE_COMPLETED'),
+        );
+      await vi.waitFor(() => expect(done('tok-1')).toBe(true), 5_000);
+
+      const later = await ask('later');
+      expect(
+        (await register(later, `${hook.url}/b`, 'tok-2')).error,
+      ).toBeUndefined();
+      const stored = await first.app.store.transaction((tx) =>
+        tx.find('pushConfigs', {}),
+      );
+      expect(stored).toHaveLength(2);
+      expect(JSON.stringify(stored)).not.toContain('tok-');
+      first.http.close();
+      await first.app.store.close();
+
+      second = await start();
+      await second.app.runUntilIdle();
+      await vi.waitFor(() => expect(done('tok-2')).toBe(true), 5_000);
+    } finally {
+      hook.close();
+      first.http.close();
+      await first.app.store.close();
+      second?.http.close();
+      await second?.app.store.close();
+    }
   });
 });
 
