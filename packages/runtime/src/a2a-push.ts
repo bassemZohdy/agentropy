@@ -20,10 +20,13 @@ import {
   type A2ATaskState,
 } from './a2a-protocol.js';
 import type { A2AStreamFrame } from './a2a-server.js';
+import { hasReason, outlastOutage, pause } from './outage.js';
 
 /** `ListTaskPushNotificationConfigs` page size: the default and the maximum (as `ListTasks`). */
 const PUSH_LIST_DEFAULT = 50;
 const PUSH_LIST_MAX = 100;
+/** The longest pause before a task whose updates broke off is followed again. */
+const FOLLOW_AGAIN_MS = 30_000;
 
 /** Push delivery transport; `redirect: 'manual'` keeps a webhook from bouncing deliveries elsewhere. */
 export type A2APushFetch = (
@@ -65,7 +68,10 @@ export interface A2APushOptions {
    * a store and no sealer, configs that carry secrets are refused: secrets are never stored in the clear.
    */
   sealer?: A2ASecretSealer;
-  /** Called when a notification is given up on; delivery is best-effort and never fails the task. */
+  /**
+   * Called when a notification is given up on, also because its secrets cannot be opened (the sealer has another key);
+   * delivery is best-effort and never fails the task.
+   */
   onDeliveryError?: (e: {
     taskId: string;
     configId: string;
@@ -98,7 +104,9 @@ interface PushRecord {
 }
 
 /** Where configs live: memory, or a store with sealed secrets. */
+/** Gives records as they are stored, with the secrets sealed; `open` is for whoever sends or shows them (FIX-116). */
 interface PushRepo {
+  open(r: PushRecord): Promise<PushRecord>;
   get(key: string): Promise<PushRecord | undefined>;
   list(c: TrustedPrincipal, taskId: string): Promise<PushRecord[]>;
   all(): Promise<[string, PushRecord][]>;
@@ -110,6 +118,7 @@ interface PushRepo {
 function memoryRepo(): PushRepo {
   const m = new Map<string, PushRecord>();
   return {
+    open: async (r) => r,
     get: async (k) => m.get(k),
     list: async (c, taskId) =>
       [...m.values()].filter(
@@ -194,11 +203,12 @@ function storeRepo(
     };
   };
   return {
+    open,
     get: async (k) => {
       const d = await store.transaction((tx) =>
         tx.get<PushRecord>('pushConfigs', k),
       );
-      return d ? open(d.value) : undefined;
+      return d?.value;
     },
     list: async (c, taskId) => {
       const docs = await store.transaction((tx) =>
@@ -206,21 +216,13 @@ function storeRepo(
           where: { tenantId: c.tenantId, taskId },
         }),
       );
-      return Promise.all(
-        docs
-          .filter((d) => d.value.creator.id === c.id)
-          .map((d) => open(d.value)),
-      );
+      return docs.map((d) => d.value).filter((r) => r.creator.id === c.id);
     },
     all: async () => {
       const docs = await store.transaction((tx) =>
         tx.find<PushRecord>('pushConfigs', {}),
       );
-      return Promise.all(
-        docs.map(
-          async (d) => [d.id, await open(d.value)] as [string, PushRecord],
-        ),
-      );
+      return docs.map((d) => [d.id, d.value]);
     },
     put: async (k, r) => {
       const value = await sealed(r);
@@ -370,34 +372,60 @@ export function createPushNotifications(
   /**
    * Follows the task as its creator and posts every update to the config's URL until terminal or deleted. The
    * first frame (the task's current state) is posted only when it differs from the last state delivered, which
-   * after a restart catches the webhook up on what it missed.
+   * after a restart or an outage of the store catches the webhook up on what it missed.
    */
   const watch = (
     push: A2APushOptions,
     key: string,
+    configId: string,
     first: TaskSnapshot,
     creator: TrustedPrincipal,
     lastState: A2ATaskState,
   ) => {
     const stop = new AbortController();
+    const { signal } = stop;
+    const taskId = first.taskId;
     const run: Promise<void> = (async () => {
-      let isFirst = true;
-      for await (const f of follow(
-        null,
-        first,
-        creator,
-        undefined,
-        stop.signal,
-      )) {
-        const state = stateOf(f.result);
-        if (isFirst) {
-          isFirst = false;
-          if (state === lastState) continue;
+      let delivered = lastState;
+      let snap = first;
+      for (let breaks = 0; !signal.aborted; breaks++) {
+        let isFirst = true;
+        let broken = false;
+        for await (const f of follow(null, snap, creator, undefined, signal)) {
+          if (f.error) {
+            broken = true;
+            break;
+          }
+          const state = stateOf(f.result);
+          if (isFirst) {
+            isFirst = false;
+            if (state === delivered) continue;
+          } else breaks = 0;
+          let r: PushRecord | undefined;
+          try {
+            r = await outlastOutage(() => repo.get(key), { signal });
+            r &&= await repo.open(r);
+          } catch (err) {
+            // The secrets cannot be opened, as after a change of the key. A closed store leaves it to the next start.
+            if (
+              !signal.aborted &&
+              !(err instanceof AgentropyError && hasReason(err, 'closed'))
+            )
+              push.onDeliveryError?.({ taskId, configId });
+            return;
+          }
+          if (!r || signal.aborted) return; // deleted
+          if ((await deliver(push, r.config, f.result)) && state) {
+            delivered = state;
+            await repo.mark(key, state).catch(() => undefined);
+          }
         }
-        const r = await repo.get(key);
-        if (!r || f.error || stop.signal.aborted) return; // deleted, or the creator lost access to the task
-        if ((await deliver(push, r.config, f.result)) && state)
-          await repo.mark(key, state).catch(() => undefined);
+        if (!broken) return;
+        // The store was away, or the creator has lost access to the task: then this throws, which ends the watcher.
+        await pause(breaks, FOLLOW_AGAIN_MS, signal);
+        snap = await outlastOutage(() => target.getTask(taskId, creator), {
+          signal,
+        });
       }
     })()
       .catch(() => undefined)
@@ -471,13 +499,14 @@ export function createPushNotifications(
           config,
           lastState,
         });
-        if (!watchers.has(key)) watch(push, key, snap, caller, lastState);
+        if (!watchers.has(key))
+          watch(push, key, config.id, snap, caller, lastState);
         return view(config);
       }
       case 'GetTaskPushNotificationConfig': {
         const r = id ? await repo.get(pushKey(caller, taskId, id)) : undefined;
         if (!r) throw new AgentropyError('NotFound', 'Push config not found');
-        return view(r.config);
+        return view((await repo.open(r)).config);
       }
       case 'ListTaskPushNotificationConfigs': {
         // FEAT-044.1: ordered by config ID, a bounded page, and an opaque cursor that only holds the last ID returned
@@ -508,18 +537,22 @@ export function createPushNotifications(
             throw new AgentropyError('SchemaViolation', 'Invalid pageToken');
           }
         }
-        const all = (await repo.list(caller, taskId))
-          .map((r) => view(r.config))
-          .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+        const all = (await repo.list(caller, taskId)).sort((x, y) =>
+          x.config.id < y.config.id ? -1 : x.config.id > y.config.id ? 1 : 0,
+        );
         const rest =
-          after === undefined ? all : all.filter((c) => c.id > after);
+          after === undefined ? all : all.filter((r) => r.config.id > after);
         const page = rest.slice(0, size);
         const last = page.at(-1);
         return {
-          configs: page,
+          configs: await Promise.all(
+            page.map(async (r) => view((await repo.open(r)).config)),
+          ),
           nextPageToken:
             last && rest.length > page.length
-              ? Buffer.from(JSON.stringify([last.id])).toString('base64url')
+              ? Buffer.from(JSON.stringify([last.config.id])).toString(
+                  'base64url',
+                )
               : '',
         };
       }
@@ -537,18 +570,18 @@ export function createPushNotifications(
     method: pushMethod,
     /**
      * Restarts a watcher for every stored config whose task is still live and whose creator can still see it.
-     * Returns how many were started.
+     * Returns how many were started. Waits for a store that is away.
      */
     async resume(): Promise<number> {
       if (!options) return 0;
       let started = 0;
-      for (const [key, r] of await repo.all()) {
+      for (const [key, r] of await outlastOutage(() => repo.all())) {
         if (watchers.has(key) || TERMINAL_A2A.has(r.lastState)) continue;
-        const snap = await target
-          .getTask(r.taskId, r.creator)
-          .catch(() => undefined);
+        const snap = await outlastOutage(() =>
+          target.getTask(r.taskId, r.creator),
+        ).catch(() => undefined);
         if (!snap) continue; // gone, or the creator lost access: nothing to deliver
-        watch(options, key, snap, r.creator, r.lastState);
+        watch(options, key, r.config.id, snap, r.creator, r.lastState);
         started++;
       }
       return started;

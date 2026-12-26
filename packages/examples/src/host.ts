@@ -39,6 +39,10 @@
  * - AGENTROPY_A2A_PUSH_SECRET  asks those peers to send push notifications to `AGENTROPY_PUBLIC_URL` (then required), so
  *                         that a remote result arrives at once instead of at the next poll. At least 32 bytes, the same on
  *                         every replica
+ * - AGENTROPY_A2A_WEBHOOKS  lets the callers of the A2A endpoint have push notifications sent to them: comma-separated
+ *                         origins, such as `https://client.example.com`. A webhook anywhere else is refused. It needs
+ *                         AGENTROPY_A2A_WEBHOOK_KEY (at least 32 bytes, the same on every replica), which encrypts the
+ *                         tokens that callers register with their webhooks
  *
  * Every numeric setting is checked when the host starts: one that is not a whole number in its range (a typo such as
  * `AGENTROPY_TICK_MS=fast`) stops the start with `InvalidConfiguration` instead of becoming a 1 ms interval. A time
@@ -54,7 +58,14 @@
  * closes. An unhandled rejection is logged as one
  * JSON line and ends the process with status 1.
  */
-import { createHash, timingSafeEqual } from 'node:crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  hkdfSync,
+  randomBytes,
+  timingSafeEqual,
+} from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -83,7 +94,9 @@ import {
   localAppTarget,
   type A2AHttpHandler,
   type A2AProviderOptions,
+  type A2APushOptions,
   type A2APushReceiver,
+  type A2ASecretSealer,
   type LocalApp,
   type SchedulerStatus,
 } from '@agentropy/runtime';
@@ -253,10 +266,100 @@ export function bearerTokens(
   };
 }
 
+/**
+ * Encrypts the secrets that callers register with their webhooks (AES-256-GCM, a key derived from `secret`), so that
+ * the database holds none in the clear. Replace with your key service. A changed secret opens nothing sealed before.
+ */
+export function webhookSealer(secret: string): A2ASecretSealer {
+  const key = Buffer.from(
+    hkdfSync('sha256', secret, '', 'agentropy/a2a-webhook/v1', 32),
+  );
+  return {
+    seal: async (plain) => {
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      const text = Buffer.concat([
+        cipher.update(plain, 'utf8'),
+        cipher.final(),
+      ]);
+      return `v1.${Buffer.concat([iv, cipher.getAuthTag(), text]).toString('base64url')}`;
+    },
+    open: async (sealed) => {
+      const raw = Buffer.from(sealed.replace(/^v1\./, ''), 'base64url');
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        key,
+        raw.subarray(0, 12),
+        { authTagLength: 16 },
+      ).setAuthTag(raw.subarray(12, 28));
+      return Buffer.concat([
+        decipher.update(raw.subarray(28)),
+        decipher.final(),
+      ]).toString('utf8');
+    },
+  };
+}
+
+/**
+ * Push notifications to the callers of the A2A endpoint, from `AGENTROPY_A2A_WEBHOOKS`, or undefined without it. A caller
+ * names the URL that the host then calls, so only the origins listed here are allowed. A setting that is not valid is
+ * `InvalidConfiguration`; the message does not repeat the value.
+ */
+export function a2aWebhooks(
+  env: Record<string, string | undefined>,
+): Omit<A2APushOptions, 'store'> | undefined {
+  const invalid = (message: string) =>
+    new AgentropyError('InvalidConfiguration', message);
+  const key = env.AGENTROPY_A2A_WEBHOOK_KEY;
+  const entries = (env.AGENTROPY_A2A_WEBHOOKS ?? '')
+    .split(',')
+    .map((e) => e.trim())
+    .filter(Boolean);
+  if (!entries.length) {
+    if (key)
+      throw invalid('AGENTROPY_A2A_WEBHOOK_KEY needs AGENTROPY_A2A_WEBHOOKS');
+    return undefined;
+  }
+  if (!env.AGENTROPY_A2A_TOKENS)
+    throw invalid(
+      'AGENTROPY_A2A_WEBHOOKS needs AGENTROPY_A2A_TOKENS, the callers whose tasks it is about',
+    );
+  if (!key || Buffer.byteLength(key) < 32)
+    throw invalid(
+      'AGENTROPY_A2A_WEBHOOKS needs AGENTROPY_A2A_WEBHOOK_KEY of at least 32 bytes',
+    );
+  const origins = new Set(
+    entries.map((entry, n) => {
+      const url = URL.canParse(entry) ? new URL(entry) : undefined;
+      if (
+        !url ||
+        !/^https?:$/.test(url.protocol) ||
+        url.href !== `${url.origin}/`
+      )
+        throw invalid(
+          `AGENTROPY_A2A_WEBHOOKS entry ${n + 1} is not an origin, such as https://client.example.com`,
+        );
+      return url.origin;
+    }),
+  );
+  return {
+    // The operator has written each origin with its scheme: http: is called only where that is what the list says.
+    allowUrl: (url) => origins.has(url.origin),
+    allowHttp: true,
+    sealer: webhookSealer(key),
+    onDeliveryError: (e) =>
+      console.error(
+        JSON.stringify({ level: 'error', event: 'a2a.webhook', ...e }),
+      ),
+  };
+}
+
 /** The A2A endpoint exposing the sample `echo` agent, or undefined when AGENTROPY_A2A_TOKENS is not set. */
 export async function a2aEndpoint(
   app: LocalApp,
   env: Record<string, string | undefined>,
+  /** Push notifications to the callers ({@link a2aWebhooks}); their configs are kept in the store of the app. */
+  webhooks?: Omit<A2APushOptions, 'store'>,
 ): Promise<A2AHttpHandler | undefined> {
   if (!env.AGENTROPY_A2A_TOKENS) return undefined;
   const tenantId = env.AGENTROPY_TENANT ?? 'default';
@@ -279,19 +382,31 @@ export async function a2aEndpoint(
     host,
   );
   const url = `${env.AGENTROPY_PUBLIC_URL ?? `http://localhost:${env.PORT ?? 8080}`}/a2a`;
-  return createA2AHttpHandler(
-    createA2AServer(localAppTarget(app), { instanceId: inst.id }),
-    {
-      authenticate: bearerTokens(env.AGENTROPY_A2A_TOKENS, tenantId),
-      agentCard: agentCardForDefinition(def, url, {
-        securitySchemes: {
-          bearer: { httpAuthSecurityScheme: { scheme: 'Bearer' } },
-        },
-        security: [{ bearer: [] }],
-        streaming: true,
+  const server = createA2AServer(localAppTarget(app), {
+    instanceId: inst.id,
+    ...(webhooks ? { push: { ...webhooks, store: app.store } } : {}),
+  });
+  // Goes on with the notifications of the process before this one, while the host starts.
+  server.resumePush().catch((err: unknown) =>
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'a2a.webhook.resume',
+        code: err instanceof AgentropyError ? err.code : 'Internal',
       }),
-    },
+    ),
   );
+  return createA2AHttpHandler(server, {
+    authenticate: bearerTokens(env.AGENTROPY_A2A_TOKENS, tenantId),
+    agentCard: agentCardForDefinition(def, url, {
+      securitySchemes: {
+        bearer: { httpAuthSecurityScheme: { scheme: 'Bearer' } },
+      },
+      security: [{ bearer: [] }],
+      streaming: true,
+      pushNotifications: webhooks !== undefined,
+    }),
+  });
 }
 
 /** What the host needs to work with A2A peers, from the environment (FEAT-111). */
@@ -733,6 +848,7 @@ export async function main(env = process.env): Promise<void> {
   const settings = parseHostEnv(env);
   const pdp = new AllowListPolicy(env.AGENTROPY_ALLOW ?? '');
   const peers = a2aPeers(env, pdp);
+  const webhooks = a2aWebhooks(env);
   const { store, workerId } = await openStore(env);
   const otel = await telemetryFromEnv(env);
   const app = createLocalApp({
@@ -763,7 +879,7 @@ export async function main(env = process.env): Promise<void> {
         }),
       ),
   });
-  const a2a = await a2aEndpoint(app, env);
+  const a2a = await a2aEndpoint(app, env, webhooks);
   const listener = hostRequestListener(
     a2a,
     healthHandler(app, state),
